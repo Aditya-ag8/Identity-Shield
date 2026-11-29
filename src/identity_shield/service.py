@@ -237,6 +237,7 @@ def connect_aws(payload: Mapping[str, Any]) -> dict[str, Any]:
     external_id = str(payload.get("external_id") or "")
     session_name = str(payload.get("session_name") or "identity-shield-session")
     scope_val = str(payload.get("scope") or "single_account")
+    read_only_mode = bool(payload["read_only_mode"]) if "read_only_mode" in payload else (scope_val == "organization")
 
     boto_session = _build_boto_session(
         auth_mode=auth_mode,
@@ -270,6 +271,7 @@ def connect_aws(payload: Mapping[str, Any]) -> dict[str, Any]:
         session_name=session_name,
         region=region,
         scope=scope_val,
+        read_only_mode=read_only_mode,
     )
     settings.update_connection_descriptor(descriptor.to_dict())
     settings.update_resources({"region": region})
@@ -420,7 +422,8 @@ def run_lab_doctor(cloud_provider: str = "all") -> dict[str, Any]:
     statuses = settings.RUNTIME_SESSION.all_statuses()
     bound_dict = settings.get_resources().to_dict()
 
-    aws_rep = doctor_module.run_doctor(session=guarded, region=region).to_dict()
+    require_tf = not bool(settings.get_connection_descriptor().read_only_mode)
+    aws_rep = doctor_module.run_doctor(session=guarded, region=region, require_terraform=require_tf).to_dict()
     gcp_rep = doctor_module.run_gcp_doctor(connection_status=statuses.get("gcp"), bound=bound_dict).to_dict()
     az_rep = doctor_module.run_azure_doctor(connection_status=statuses.get("azure"), bound=bound_dict).to_dict()
     by_cloud = {"aws": aws_rep, "gcp": gcp_rep, "azure": az_rep}
@@ -1420,6 +1423,11 @@ JOBS = JobManager()
 def start_campaign_job(payload: Mapping[str, Any], *, db_path: Path | None = None) -> str:
     path = ensure_database(db_path)
     synthetic = bool(payload.get("synthetic", True))
+    if not synthetic and settings.get_connection_descriptor().read_only_mode:
+        raise RuntimeError(
+            "Read-Only SIEM Mode is enabled for this AWS connection. Live attack detonation is blocked to "
+            "protect your account/organization; use Synthetic Rehearsal or switch to Sandbox Mode only on a disposable test account."
+        )
     sets = list(payload.get("sets") or ["baseline", "ofat", "pairwise"])
     techniques = [str(t).upper() for t in (payload.get("techniques") or []) if str(t).strip()]
     cloud_filter = str(payload.get("cloud_provider") or "all").strip().lower()
@@ -1473,6 +1481,11 @@ def start_campaign_job(payload: Mapping[str, Any], *, db_path: Path | None = Non
                 account_id = bound.azure_subscription_id or "00000000-0000-0000-0000-000000000001"
                 region = bound.azure_location or "eastus"
         else:
+            if settings.get_connection_descriptor().read_only_mode:
+                raise RuntimeError(
+                    "Read-Only SIEM Mode is enabled for this AWS connection. Live attack detonation is blocked to "
+                    "protect your account/organization; use Synthetic Rehearsal or switch to Sandbox Mode only on a disposable test account."
+                )
             if "aws" in selected_clouds and not lab_session.has_credentials():
                 raise RuntimeError("No active AWS session found. Connect an AWS account before launching a live campaign.")
             if selected_clouds - {"aws"}:
@@ -1549,6 +1562,12 @@ def start_campaign_job(payload: Mapping[str, Any], *, db_path: Path | None = Non
 
 
 def start_lab_up_job(extra_vars: Mapping[str, Any] | None = None) -> str:
+    if settings.get_connection_descriptor().read_only_mode:
+        raise RuntimeError(
+            "Read-Only SIEM Mode blocks Terraform Deploy Lab (`lab up`) to protect your account/organization. "
+            "Switch to Sandbox Mode in Connections only on a disposable test account."
+        )
+
     def task(log) -> dict[str, Any]:
         if not provision.available():
             raise RuntimeError("Terraform CLI is not installed on PATH.")
@@ -1608,6 +1627,10 @@ def start_lab_up_job(extra_vars: Mapping[str, Any] | None = None) -> str:
 
 
 def start_lab_down_job(*, check_only: bool = False) -> str:
+    if not check_only and settings.get_connection_descriptor().read_only_mode:
+        raise RuntimeError(
+            "Read-Only SIEM Mode blocks Terraform Destroy Lab (`lab down`) to protect your account/organization."
+        )
     title = "Census Check (Check-Only)" if check_only else "Destroy AWS Lab & Verify Zero Residue"
 
     def task(log) -> dict[str, Any]:

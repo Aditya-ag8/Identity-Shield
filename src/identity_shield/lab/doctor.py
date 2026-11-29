@@ -20,25 +20,25 @@ from identity_shield.lab.aws import GuardedSession
 from identity_shield.lab.models import Check, DoctorReport
 
 
-def _terraform_check() -> Check:
+def _terraform_check(*, required: bool = True) -> Check:
     if not provision.available():
         return Check(
             name="terraform",
-            status="fail",
-            detail="not installed or not on PATH",
-            remedy="winget install Hashicorp.Terraform (then open a new shell)",
+            status="fail" if required else "warn",
+            detail="not installed or not on PATH" + ("" if required else " — optional in Read-Only SIEM mode"),
+            remedy="Optional unless deploying a disposable AWS test sandbox: winget install Hashicorp.Terraform",
         )
     return Check(name="terraform", status="ok", detail=f"{provision.version() or 'unknown version'}")
 
 
-def _workdir_check(directory: str | Path | None) -> Check:
+def _workdir_check(directory: str | Path | None, *, required: bool = True) -> Check:
     root = Path(directory) if directory else config.TERRAFORM_LAB
     if (root / "main.tf").is_file():
         return Check(name="terraform root", status="ok", detail=str(root))
     return Check(
         name="terraform root",
-        status="fail",
-        detail=f"no main.tf in {root}",
+        status="fail" if required else "warn",
+        detail=f"no main.tf in {root}" + ("" if required else " (optional in Read-Only SIEM mode)"),
         remedy="run from the repository root, or pass --workdir infra/terraform/envs/lab",
     )
 
@@ -123,11 +123,12 @@ def run_doctor(
     directory: str | Path | None = None,
     region: str | None = None,
     session: GuardedSession | None = None,
+    require_terraform: bool = True,
 ) -> DoctorReport:
     session = session or GuardedSession(region_name=region)
     checks: list[Check] = [
-        _terraform_check(),
-        _workdir_check(directory),
+        _terraform_check(required=require_terraform),
+        _workdir_check(directory, required=require_terraform),
         _credentials_check(session),
         _region_check(session, region),
     ]

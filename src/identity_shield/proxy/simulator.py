@@ -46,7 +46,7 @@ def send_sample_traffic(
         results.append(item)
         return item
 
-    if scenario in {"baseline", "mixed"}:
+    if scenario in {"baseline", "mixed", "multicloud_mixed"}:
         # 1. Clean baseline traffic from developer tool so Drift detector learns normal profile
         normal_headers = {
             "Authorization": "AWS4-HMAC-SHA256 Credential=AKIADEVOPERATOR1/20261126/eu-west-1/s3/aws4_request",
@@ -56,7 +56,7 @@ def send_sample_traffic(
             _send("HEAD", "/app-assets-bucket", headers=normal_headers)
         _send("GET", "/api/health", headers={"User-Agent": "Mozilla/5.0", "X-Identity-User": "alice"})
 
-    if scenario in {"aws_attack", "mixed"}:
+    if scenario in {"aws_attack", "mixed", "multicloud_mixed"}:
         # 2. Same developer key suddenly swaps tool -> curl, runs discovery burst -> persistence chain
         aws_attacker = {
             "Authorization": "AWS4-HMAC-SHA256 Credential=AKIADEVOPERATOR1/20261126/us-east-1/iam/aws4_request",
@@ -87,7 +87,7 @@ def send_sample_traffic(
             },
         )
 
-    if scenario in {"webapp_attack", "mixed"}:
+    if scenario in {"webapp_attack", "mixed", "multicloud_mixed"}:
         # 3. Cloud Web App auth failure burst (triggers 401 threshold >= 4), sensitive probe & traversal
         for _ in range(5):
             _send(

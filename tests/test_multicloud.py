@@ -1283,3 +1283,71 @@ def test_multicloud_lab_attacks_variants_and_campaigns_parity(mc_env, monkeypatc
         assert an_gcp["summary"]["overall"]["detected"] >= 1
     finally:
         settings.RUNTIME_SESSION.clear()
+
+
+def test_readonly_siem_guardrail_optional_terraform_and_multicloud_mixed_proxy(mc_env, monkeypatch):
+    """Verify Read-Only SIEM guardrail blocks destructive ops, Terraform is optional in SIEM mode, and multicloud_mixed hits AWS/GCP/Azure/Web."""
+    from identity_shield import service
+    from identity_shield.lab import provision
+
+    tok = web_app.get_session_token()
+    hdrs = {"x-identity-shield-token": tok}
+    monkeypatch.setattr(provision, "available", lambda: False)
+    settings.RUNTIME_SESSION.clear()
+    try:
+        # 1. Connect mock AWS session in Read-Only SIEM Mode (e.g. customer org telemetry role)
+        from aws_fakes import FakeClient, FakeSession
+
+        fake_aws = FakeSession(
+            {
+                "sts": FakeClient({"get_caller_identity": {"Account": "123456789012", "Arn": "arn:aws:iam::123456789012:role/siem-ro"}}),
+                "organizations": FakeClient({"describe_organization": {"Organization": {"Id": "o-org123", "FeatureSet": "ALL"}}}),
+            },
+            region="eu-west-1",
+        )
+        fake_aws.region_name = "eu-west-1"
+        fake_aws.get_credentials = lambda: object()
+        desc_obj = settings.update_connection_descriptor({"scope": "organization", "read_only_mode": True, "region": "eu-west-1"})
+        settings.RUNTIME_SESSION.set_connection(
+            descriptor=desc_obj,
+            boto_session=fake_aws,
+            classification={"organization_status": "full_features", "effective_scope": "organization"},
+            caller_arn="arn:aws:iam::123456789012:role/siem-ro",
+            account_id="123456789012",
+        )
+
+        # Doctor succeeds without Terraform in Read-Only SIEM mode (warns cleanly)
+        doc_aws = _raw_asgi("POST", "/api/lab/doctor", payload={"cloud_provider": "aws"}, headers=hdrs)
+        assert doc_aws.status_code == 200
+        assert doc_aws.json()["ok"] is True, doc_aws.json()
+        tf_check = next(c for c in doc_aws.json()["checks"] if c["name"] == "terraform")
+        assert tf_check["status"] == "warn"
+        assert "optional" in tf_check["detail"].lower()
+
+        # Terraform deploy/destroy & live attacks are blocked in Read-Only SIEM mode
+        r_up = _raw_asgi("POST", "/api/lab/up", payload={}, headers=hdrs)
+        assert r_up.status_code == 400 and "Read-Only SIEM Mode" in r_up.text
+        r_down = _raw_asgi("POST", "/api/lab/down", payload={"check_only": False}, headers=hdrs)
+        assert r_down.status_code == 400 and "Read-Only SIEM Mode" in r_down.text
+        r_live = _raw_asgi("POST", "/api/campaigns/run", payload={"synthetic": False, "techniques": ["T1530"]}, headers=hdrs)
+        assert r_live.status_code == 400 and "Read-Only SIEM Mode" in r_live.text
+
+        # Synthetic rehearsal stays allowed in Read-Only SIEM mode
+        variants_dir = mc_env["tmp"] / "variants"
+        variants_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(config, "VARIANTS_DIR", variants_dir)
+        r_syn = _raw_asgi("POST", "/api/campaigns/run", payload={"synthetic": True, "techniques": ["T1530"], "sets": ["baseline"]}, headers=hdrs)
+        assert r_syn.status_code == 200
+
+        # 2. Verify multicloud_mixed proxy simulator hits AWS, GCP, Azure, and Web App probes together
+        r_sim = _raw_asgi("POST", "/api/proxy/simulate", payload={"scenario": "multicloud_mixed"}, headers=hdrs)
+        assert r_sim.status_code == 200
+        PROXY_RUNTIME.stop()
+        px = _raw_asgi("GET", "/api/proxy/events?limit=100", headers=hdrs).json()["events"]
+        clouds = {e["cloud_provider"] for e in px}
+        kinds = {e["traffic_kind"] for e in px}
+        assert {"aws", "gcp", "azure"} <= clouds
+        assert {"aws_api", "gcp_api", "azure_api", "http_app"} <= kinds
+    finally:
+        PROXY_RUNTIME.stop()
+        settings.RUNTIME_SESSION.clear()

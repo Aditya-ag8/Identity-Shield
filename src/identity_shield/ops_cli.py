@@ -191,6 +191,8 @@ def config_main(argv: list[str] | None = None) -> int:
     p_conn.add_argument("--external-id", default="")
     p_conn.add_argument("--region", default="eu-west-1")
     p_conn.add_argument("--scope", choices=["single_account", "organization"], default="single_account")
+    p_conn.add_argument("--read-only", dest="read_only", action="store_true", default=None, help="enable Read-Only SIEM Mode (blocks live attacks & Terraform apply)")
+    p_conn.add_argument("--sandbox", dest="read_only", action="store_false", help="allow live sandbox attacks & Terraform deploy/destroy")
     p_conn.add_argument("--json", action="store_true")
 
     p_cgcp = sub.add_parser("connect-gcp", help="connect & verify GCP account/project or whole GCP Organization")
@@ -300,16 +302,17 @@ def config_main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.action == "connect":
-        res = service.connect_aws(
-            {
-                "auth_mode": args.mode,
-                "profile_name": args.profile,
-                "role_arn": args.role_arn,
-                "external_id": args.external_id,
-                "region": args.region,
-                "scope": args.scope,
-            }
-        )
+        conn_payload: dict[str, Any] = {
+            "auth_mode": args.mode,
+            "profile_name": args.profile,
+            "role_arn": args.role_arn,
+            "external_id": args.external_id,
+            "region": args.region,
+            "scope": args.scope,
+        }
+        if args.read_only is not None:
+            conn_payload["read_only_mode"] = bool(args.read_only)
+        res = service.connect_aws(conn_payload)
         print(json.dumps(res, indent=2))
         return 0
 

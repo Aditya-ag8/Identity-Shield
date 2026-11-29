@@ -673,9 +673,11 @@ function updateHeaderAndSidebar() {
   const chipAws = document.getElementById("pill-aws");
   if (chipAws) {
     if (connAws.connected) {
-      const reg = (connAws.descriptor || {}).region || "";
+      const descA = connAws.descriptor || {};
+      const reg = descA.region || "";
+      const roTag = descA.read_only_mode ? " · RO SIEM" : "";
       chipAws.className = "status-chip ok";
-      chipAws.innerHTML = `<span class="dot"></span><span>AWS: ${esc(connAws.account_id)} (${esc(reg)})</span>`;
+      chipAws.innerHTML = `<span class="dot"></span><span>AWS: ${esc(connAws.account_id)} (${esc(reg)})${roTag}</span>`;
     } else {
       chipAws.className = "status-chip warn";
       chipAws.innerHTML = `<span class="dot warn"></span><span>AWS: Offline</span>`;
@@ -1160,6 +1162,12 @@ async function renderConnections(root) {
             <div class="field"><label>Secret Access Key</label><input class="mono" type="password" id="conn-sk" /></div>
             <div class="field"><label>Session Token (Optional)</label><input class="mono" type="password" id="conn-st" /></div>`
     }
+          <div class="field">
+            <label class="check-pill">
+              <input type="checkbox" id="conn-readonly" ${(descAws.read_only_mode || descAws.scope === "organization") ? "checked" : ""} />
+              <span>Read-Only SIEM Mode (Block Live Attacks &amp; Terraform Apply — Recommended for Org / Prod)</span>
+            </label>
+          </div>
           <div class="row-flex" style="margin-top:4px">
             <button type="button" class="btn btn-primary" id="btn-test-connect">Connect &amp; Verify AWS</button>
             ${connAws.connected ? `<button type="button" class="btn btn-secondary" id="btn-disconnect">Disconnect</button>` : ""}
@@ -1175,6 +1183,7 @@ async function renderConnections(root) {
             <table><tbody>
               <tr><th>Account ID</th><td class="mono">${esc(connAws.account_id)}</td></tr>
               <tr><th>Caller ARN</th><td class="mono">${esc(connAws.caller_arn)}</td></tr>
+              <tr><th>Guardrail Mode</th><td><span class="badge ${descAws.read_only_mode ? "ok" : "warn"}">${descAws.read_only_mode ? "Read-Only SIEM (Safe)" : "Sandbox Mode (Writes Allowed)"}</span></td></tr>
               <tr><th>Org Status</th><td>${esc((connAws.classification || {}).organization_status || "unknown")}</td></tr>
               <tr><th>Effective Scope</th><td>${esc((connAws.classification || {}).effective_scope)}</td></tr>
             </tbody></table>
@@ -1480,6 +1489,10 @@ async function renderConnections(root) {
         bindNavigationClicks(root);
       });
     };
+    document.getElementById("conn-scope").onchange = (e) => {
+      const ro = document.getElementById("conn-readonly");
+      if (ro && e.target.value === "organization") ro.checked = true;
+    };
     const btnConn = document.getElementById("btn-test-connect");
     btnConn.onclick = async () => {
       btnConn.disabled = true;
@@ -1488,6 +1501,7 @@ async function renderConnections(root) {
           auth_mode: STATE.connMode,
           region: document.getElementById("conn-region").value.trim() || "eu-west-1",
           scope: document.getElementById("conn-scope").value,
+          read_only_mode: document.getElementById("conn-readonly").checked,
         };
         if (STATE.connMode === "profile") {
           payload.profile_name = document.getElementById("conn-profile").value.trim();
@@ -1898,9 +1912,18 @@ async function renderLab(root) {
 
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">Terraform Lab (AWS)</h3>
+          <h3 class="card-title">AWS Sandbox Lab (Optional · Terraform)</h3>
           <span class="badge">Budget: $${th.budget_usd ?? 50}</span>
         </div>
+
+        <div class="small-text muted-text" style="margin-bottom:8px">
+          Optional: Only needed to auto-create &amp; destroy a disposable AWS test sandbox. Normal AWS / GCP / Azure SIEM users connect directly and skip this.
+        </div>
+
+        ${(connAws.connected && (connAws.descriptor || {}).read_only_mode)
+      ? `<div class="notice warn" style="margin-bottom:10px">Read-Only SIEM Mode is active on this AWS connection: Deploy Lab and Destroy Lab are locked to protect your account.</div>`
+      : ""
+    }
 
         <div class="small-text" style="margin-bottom:12px">
           Data events: <strong>${th.enable_data_events ? "On" : "Off"}</strong> ·
@@ -1910,9 +1933,9 @@ async function renderLab(root) {
 
         <div class="row-flex" style="margin-bottom:12px">
           <button type="button" class="btn btn-secondary" id="btn-tf-plan">Plan</button>
-          <button type="button" class="btn btn-primary" id="btn-tf-up">Deploy Lab</button>
+          <button type="button" class="btn btn-primary" id="btn-tf-up" ${(connAws.connected && (connAws.descriptor || {}).read_only_mode) ? "disabled title='Blocked in Read-Only SIEM Mode'" : ""}>Deploy Lab</button>
           <button type="button" class="btn btn-secondary" id="btn-tf-check">Check Residue</button>
-          <button type="button" class="btn btn-danger" id="btn-tf-down">Destroy Lab</button>
+          <button type="button" class="btn btn-danger" id="btn-tf-down" ${(connAws.connected && (connAws.descriptor || {}).read_only_mode) ? "disabled title='Blocked in Read-Only SIEM Mode'" : ""}>Destroy Lab</button>
         </div>
 
         <div id="tf-output-area">
@@ -3038,7 +3061,9 @@ async function renderCampaigns(root) {
 
           <div id="camp-live-warn" class="notice warn hidden">
             ${conn.connected
-      ? `Executing live against AWS account <strong>${esc(conn.account_id)}</strong> (GCP &amp; Azure execute via Synthetic Rehearsal or Live SIEM Log Pull).`
+      ? ((conn.descriptor || {}).read_only_mode
+          ? `AWS account <strong>${esc(conn.account_id)}</strong> is in <strong>Read-Only SIEM Mode</strong>. Live attack execution is blocked; run Synthetic Rehearsal or switch to Sandbox Mode on a test account.`
+          : `Executing live against AWS account <strong>${esc(conn.account_id)}</strong> (GCP &amp; Azure execute via Synthetic Rehearsal or Live SIEM Log Pull).`)
       : `AWS is offline. Connect AWS in Connections for Live Sandbox runs, or use Synthetic Rehearsal for AWS, GCP &amp; Azure.`
     }
           </div>
@@ -3306,6 +3331,10 @@ async function renderCampaigns(root) {
       }
       if (!conn.connected) {
         toast("Connect AWS before running live campaign", "err");
+        return;
+      }
+      if ((conn.descriptor || {}).read_only_mode) {
+        toast("Read-Only SIEM Mode is enabled — live attacks are blocked; run Synthetic Rehearsal instead", "err");
         return;
       }
     }

@@ -173,6 +173,7 @@ class ConnectionDescriptor:
     session_name: str = "identity-shield-session"
     region: str = "eu-west-1"
     scope: str = "single_account"
+    read_only_mode: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -190,6 +191,7 @@ class ConnectionDescriptor:
             session_name=str(data.get("session_name") or defaults.session_name),
             region=str(data.get("region") or defaults.region),
             scope=str(data.get("scope") or defaults.scope),
+            read_only_mode=bool(data.get("read_only_mode", defaults.read_only_mode)),
         )
 
 
@@ -204,6 +206,7 @@ class GcpConnectionDescriptor:
     region: str = "us-central1"
     scope: str = "single_project"  # single_project | organization
     gcloud_config: str = ""
+    read_only_mode: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -221,6 +224,7 @@ class GcpConnectionDescriptor:
             region=str(data.get("region") or defaults.region),
             scope=str(data.get("scope") or defaults.scope),
             gcloud_config=str(data.get("gcloud_config") or ""),
+            read_only_mode=bool(data.get("read_only_mode", True)),
         )
 
 
@@ -235,6 +239,7 @@ class AzureConnectionDescriptor:
     client_id: str = ""
     location: str = "eastus"
     scope: str = "single_subscription"  # single_subscription | organization
+    read_only_mode: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
