@@ -210,11 +210,7 @@ def _metric_label(row: dict) -> str:
 def _provenance_badge(summary: dict) -> None:
     provenance = summary.get("provenance", {})
     if provenance.get("synthetic_trials") and not provenance.get("live_trials"):
-        st.warning(
-            "Synthetic rehearsal only: these events were derived from fixtures, "
-            "not captured from AWS. The rates demonstrate the pipeline; they are "
-            "not findings."
-        )
+        st.warning(f"Synthetic rehearsal · {provenance['synthetic_trials']} fixture-based trials.")
     elif provenance.get("synthetic_trials"):
         st.info(
             f"{provenance['synthetic_trials']} synthetic rehearsal trial(s) are "
@@ -264,80 +260,62 @@ def _factor_levels(summary: dict) -> pd.DataFrame:
 def _overview(db_path: str, ruleset: str, run_id: str | None) -> None:
     summary = summary_for(db_path, ruleset, run_id)
     _provenance_badge(summary)
-    overall = summary.get("overall", {"valid": 0, "detection_rate": None, "evasion_rate": None, "invalid_or_unverified": 0, "wilson_low": None, "wilson_high": None})
+    overall = summary["overall"]
     false_alarms = false_alarms_for(db_path, ruleset, run_id)
 
-    columns = st.columns(5)
-    columns[0].metric("Valid attack trials", overall["valid"])
-    columns[1].metric(
-        "Detection",
-        _pct(overall["detection_rate"]),
-        help=f"Wilson 95%: {_pct(overall['wilson_low'])}–{_pct(overall['wilson_high'])}",
+    detection, valid, alarms = st.columns(3)
+    detection.metric(
+        "Detection rate",
+        _pct(overall["detection_rate"]) if overall["valid"] else "—",
+        help=f"{overall['detected']} of {overall['valid']} valid trials detected",
     )
-    columns[2].metric("Evasion", _pct(overall["evasion_rate"]))
-    columns[3].metric(
-        "False alarms",
-        _pct(false_alarms.get("rate")),
-        help=f"{false_alarms.get('alerted', 0)}/{false_alarms.get('trials', 0)} benign trials alerted",
-    )
-    columns[4].metric("Invalid / unverified", overall["invalid_or_unverified"])
-
-    st.caption(
-        "A trial is detected when any rule in the selected set alerts on one of its "
-        "events. A trial is valid when the attack verified and the captured evidence "
-        "differed from the baseline; invalid trials are excluded from the denominator."
+    valid.metric("Valid trials", overall["valid"], help=f"{overall['invalid_or_unverified']} invalid or unverified trials")
+    alarms.metric(
+        "False alarm rate",
+        _pct(false_alarms["rate"]) if false_alarms["trials"] else "—",
+        help=f"{false_alarms['alerted']} of {false_alarms['trials']} benign trials triggered alerts",
     )
 
     table = _technique_table(summary)
     if table.empty:
-        st.info("No attack trials yet. Run a campaign from the **Simulate & Attack** tab.")
+        st.info("No campaign trials match this selection.")
         return
 
-    left, right = st.columns([3, 2])
-    with left:
-        st.subheader("Detection by technique")
-        figure = px.bar(
-            table.sort_values("evasion", ascending=False),
-            x="evasion",
-            y="technique",
-            orientation="h",
-            text=table.sort_values("evasion", ascending=False)["evasion"].map(_pct),
-            labels={"evasion": "evasion rate", "technique": ""},
-            color="evasion",
-            color_continuous_scale="RdYlGn_r",
-            range_color=(0, 1),
-        )
-        figure.update_layout(height=max(280, 36 * len(table)), coloraxis_showscale=False)
-        st.plotly_chart(figure, width="stretch")
-    with right:
-        st.subheader("Trial counts")
-        st.dataframe(
-            table[["technique", "valid", "detected", "evasion", "alerts"]].assign(
-                evasion=table["evasion"].map(_pct)
-            ),
-            hide_index=True,
-            width="stretch",
-        )
+    st.subheader("Technique coverage")
+    coverage = table[["technique", "detected", "valid", "detection_rate"]].copy()
+    coverage["detection_rate"] = coverage["detection_rate"].map(_pct).where(coverage["valid"] > 0, "—")
+    st.dataframe(
+        coverage.rename(columns={"technique": "Technique", "detected": "Detected", "valid": "Valid trials", "detection_rate": "Detection rate"}),
+        hide_index=True,
+        width="stretch",
+        height=min(35 * (len(coverage) + 1) + 4, 250),
+    )
 
-    try:
-        paired = paired_for(db_path, "baseline-v1", "improved-v1", run_id)
-    except Exception:  # noqa: BLE001
-        paired = None
-    if paired and paired.get("pairs"):
-        st.subheader("Round-1 to round-2")
-        test = paired["mcnemar"]
-        st.write(
-            f"Paired trials: **{paired['pairs']}**. Baseline "
-            f"**{_pct(paired['baseline_detection_rate'])}**, improved "
-            f"**{_pct(paired['improved_detection_rate'])}**, delta "
-            f"**{paired['delta']:+.1%}**. McNemar exact p = "
-            f"**{test['p_value']:.4g}** (baseline-only {test['baseline_only']}, "
-            f"improved-only {test['improved_only']})."
-        )
+    with st.expander("Detailed analysis"):
         st.caption(
-            "The test is powered for a large swing, not a few points. Read the "
-            "interval and the per-technique table before claiming an improvement."
+            f"{overall['invalid_or_unverified']} trials excluded · "
+            f"Detection rate 95% Wilson interval {_pct(overall['wilson_low'])}–{_pct(overall['wilson_high'])}"
+            if overall["valid"] else "No valid trials in this selection."
         )
+        st.dataframe(table, hide_index=True, width="stretch")
+        measured = table[table["valid"] > 0].sort_values("evasion")
+        if not measured.empty:
+            figure = px.bar(
+                measured, x="evasion", y="technique", orientation="h",
+                labels={"evasion": "Miss rate", "technique": "Technique"},
+                color_discrete_sequence=["#262626"],
+            )
+            figure.update_xaxes(tickformat=".0%", range=[0, 1])
+            st.plotly_chart(figure, width="stretch")
+        paired = paired_for(db_path, "baseline-v1", "improved-v1", run_id)
+        if paired.get("pairs"):
+            st.subheader("Ruleset comparison")
+            st.write(
+                f"Across **{paired['pairs']} paired trials**, detection was "
+                f"**{_pct(paired['baseline_detection_rate'])}** with baseline-v1 and "
+                f"**{_pct(paired['improved_detection_rate'])}** with improved-v1. "
+                f"McNemar exact p = {paired['mcnemar']['p_value']:.4g}."
+            )
 
 
 def _variants(db_path: str, ruleset: str, run_id: str | None) -> None:
@@ -455,7 +433,7 @@ def _heatmap(db_path: str, ruleset: str, run_id: str | None) -> None:
         return
     figure = px.imshow(
         pivot,
-        color_continuous_scale="RdYlGn_r",
+        color_continuous_scale=["#f5f5f5", "#161616"],
         zmin=0,
         zmax=1,
         aspect="auto",
@@ -464,7 +442,7 @@ def _heatmap(db_path: str, ruleset: str, run_id: str | None) -> None:
     )
     figure.update_layout(height=max(320, 42 * len(pivot)))
     st.plotly_chart(figure, width="stretch")
-    st.caption("Red = the rule set missed that level more often. Cell counts:")
+    st.caption("Darker cells indicate higher miss rates. Trial counts are shown below.")
     st.dataframe(counts.fillna(0).astype(int), width="stretch")
 
 
@@ -645,10 +623,18 @@ def _captured_events(db_path: str) -> None:
 
 
 def main() -> None:
-    st.title("🛡️ Identity Shield — Cloud Security Control Plane")
-    st.caption(
-        "Empirical AWS CloudTrail Detection Resilience & MITRE ATT&CK Evaluation Suite."
+    st.markdown(
+        """<style>
+        .stMainBlockContainer, .main .block-container {
+            max-width: none;
+            padding-inline: clamp(1rem, 1.5vw, 1.75rem);
+            padding-top: 4rem;
+            padding-bottom: 2rem;
+        }
+        </style>""",
+        unsafe_allow_html=True,
     )
+    st.title("Identity Shield")
 
     # 1. State Initialization
     if "aws_connected" not in st.session_state:
@@ -660,7 +646,7 @@ def main() -> None:
 
     # 2. Sidebar Configuration
     with st.sidebar:
-        st.header("⚙️ Configuration")
+        st.header("Workspace")
         default_db = str(config.resolve_db())
         db_path = Path(st.text_input("Database (SQLite)", value=default_db, help="Local SQLite file"))
 
@@ -677,7 +663,6 @@ def main() -> None:
         ensure_schema_and_rules(db_path)
 
         # Database health counts
-        st.markdown("#### Database Status")
         try:
             stat_counts = query(
                 str(db_path),
@@ -694,27 +679,15 @@ def main() -> None:
         except Exception:
             c_runs = c_trials = c_events = c_alerts = 0
 
-        sc1, sc2 = st.columns(2)
-        sc1.metric("Runs", c_runs)
-        sc2.metric("Trials", c_trials)
-        sc3, sc4 = st.columns(2)
-        sc3.metric("Events", c_events)
-        sc4.metric("Alerts", c_alerts)
+        with st.expander("Database details"):
+            st.write(f"{c_runs} runs · {c_trials} trials · {c_events} events · {c_alerts} alerts")
+            if st.button("Reset database", help="Clear the selected SQLite database"):
+                from identity_shield.db.init import init_db
 
-        if c_events == 0:
-            st.success("🟢 Clean Database (Zero fake/dummy data)")
-        else:
-            st.info(f"Telemetry active ({c_events} events)")
-
-        if st.button("🧹 Reset Database (Wipe)", help="Reset data/identity_shield.db to 0 rows"):
-            from identity_shield.db.init import init_db
-
-            init_db(db_path, drop=True)
-            ensure_schema_and_rules(db_path)
-            st.success("Database wiped clean!")
-            st.rerun()
-
-        st.divider()
+                init_db(db_path, drop=True)
+                ensure_schema_and_rules(db_path)
+                st.success("Database reset.")
+                st.rerun()
 
         # Ruleset and Run selectors
         rulesets = query(
@@ -744,37 +717,20 @@ def main() -> None:
         )
         run_id = None if chosen == "All runs" else chosen
 
-    # 3. Top Status Context Banner
     conn_info = st.session_state.get("session_info", {})
-    if st.session_state.get("aws_connected"):
-        st.success(
-            f"**Connected AWS Account:** `{conn_info.get('account_id')}` | "
-            f"**Region:** `{conn_info.get('region')}` | "
-            f"**Org Status:** `{conn_info.get('org_status')}` | "
-            f"**Caller:** `{conn_info.get('caller_arn')}`"
-        )
-    else:
-        st.warning(
-            "⚪ **AWS Cloud:** Disconnected. Connect in the **AWS Connect** tab for live lab testing, "
-            "or run offline **Synthetic Rehearsals** ($0 AWS cost)."
-        )
-
-    # 4. Primary Tabs Layout
-    main_tabs = st.tabs(
-        [
-            "🔌 AWS Connect",
-            "🏗️ Lab & Resources",
-            "⚔️ Simulate & Attack",
-            "📊 Detection Analytics",
-            "💻 Command Console",
-        ]
+    analytics_tab, campaign_tab, connection_tab, lab_tab, console_tab = st.tabs(
+        ["Overview", "Simulate & Attack", "AWS Connect", "Lab & Resources", "Command Console"]
     )
 
     # --------------------------------------------------------------------------
     # TAB 1: AWS Connect & Authentication
     # --------------------------------------------------------------------------
-    with main_tabs[0]:
-        st.header("AWS Environment Connection & Identity Integration")
+    with connection_tab:
+        st.header("AWS connection")
+        if st.session_state.get("aws_connected"):
+            st.success(f"Connected to {conn_info.get('account_id')} in {conn_info.get('region')}")
+        else:
+            st.caption("Disconnected")
         st.markdown(
             "Connect an AWS environment without disclosing permanent secrets. "
             "Supports local AWS CLI profiles and least-privilege STS AssumeRole."
@@ -824,11 +780,11 @@ def main() -> None:
             with col_sk:
                 secret_key = st.text_input("Secret Access Key", type="password")
             session_token = st.text_input("Session Token (Optional)", type="password")
-            st.caption("🔒 Credentials reside strictly in memory for this session and are never saved to disk or database.")
+            st.caption("Credentials reside strictly in memory for this session and are never saved to disk or database.")
 
         c_connect, c_disconnect = st.columns([1, 4])
         with c_connect:
-            if st.button("🚀 Test & Connect", type="primary"):
+            if st.button("Test & Connect", type="primary"):
                 try:
                     from identity_shield import service
 
@@ -886,7 +842,7 @@ def main() -> None:
     # --------------------------------------------------------------------------
     # TAB 2: Lab Infrastructure & Live Resource Monitor
     # --------------------------------------------------------------------------
-    with main_tabs[1]:
+    with lab_tab:
         st.header("Lab Infrastructure & Resource Monitor")
         st.markdown(
             "Inspect and verify lab components, CloudTrail logging, S3 crown jewels, "
@@ -895,7 +851,7 @@ def main() -> None:
 
         col_doc, col_cen = st.columns(2)
         with col_doc:
-            if st.button("🩺 Run Environment Doctor", help="Verify Terraform, AWS credentials, and guardrails"):
+            if st.button("Run Environment Doctor", help="Verify Terraform, AWS credentials, and guardrails"):
                 try:
                     from identity_shield import service
 
@@ -910,7 +866,7 @@ def main() -> None:
                     st.error(f"Doctor failed: {exc}")
 
         with col_cen:
-            if st.button("🔍 Run Live Resource Census", help="Read-only enumeration of lab resources"):
+            if st.button("Run Live Resource Census", help="Read-only enumeration of lab resources"):
                 try:
                     from identity_shield import service
 
@@ -965,7 +921,7 @@ def main() -> None:
     # --------------------------------------------------------------------------
     # TAB 3: Attack Simulation & Campaign Runner
     # --------------------------------------------------------------------------
-    with main_tabs[2]:
+    with campaign_tab:
         st.header("Attack Simulation & Campaign Runner")
         st.markdown(
             "Execute ATT&CK campaigns. Choose between **Synthetic Rehearsal** (offline fixtures, $0 AWS cost) "
@@ -994,7 +950,7 @@ def main() -> None:
                     "Technique": tech_id,
                     "Name": name,
                     "Tactic": tactic,
-                    "Available": "🟢 YES" if cap.available else "🟡 GATED",
+                    "Available": "Available" if cap.available else "Gated",
                     "Reason": cap.reason,
                     "Dependencies": ", ".join(cap.required_services) if cap.required_services else "offline fixture",
                 }
@@ -1014,9 +970,9 @@ def main() -> None:
             reps = st.slider("Repetitions", min_value=1, max_value=3, value=1)
 
         if not is_synthetic and not st.session_state.get("aws_connected"):
-            st.warning("⚠️ Live AWS Campaign requires an active connection in the 'AWS Connect' tab.")
+            st.warning("Live AWS Campaign requires an active connection in the 'AWS Connect' tab.")
 
-        if st.button("🚀 Launch Campaign", type="primary"):
+        if st.button("Launch Campaign", type="primary"):
             cmd = [
                 sys.executable,
                 "-m",
@@ -1077,15 +1033,11 @@ def main() -> None:
     # --------------------------------------------------------------------------
     # TAB 4: Detection Analytics
     # --------------------------------------------------------------------------
-    with main_tabs[3]:
-        st.header("Detection Analytics & Rule Evaluation")
+    with analytics_tab:
+        st.header("Detection summary")
         if c_runs == 0:
-            st.info(
-                "✨ **No Campaign Runs Recorded Yet**\n\n"
-                "The database is clean and free of pre-feeded fake data. "
-                "Go to **Simulate & Attack** to run a simulation or launch a quick rehearsal below."
-            )
-            if st.button("⚡ Run Quick Synthetic Rehearsal (T1530 S3 Exfiltration)"):
+            st.info("No campaign results yet. Run an offline sample to see detection coverage.")
+            if st.button("Run offline sample"):
                 with st.spinner("Running quick synthetic rehearsal..."):
                     cmd = [
                         sys.executable,
@@ -1106,42 +1058,33 @@ def main() -> None:
                 st.success("Quick rehearsal complete!")
                 st.rerun()
         else:
-            analytics_tabs = st.tabs(
-                [
-                    "Overview",
-                    "Variants",
-                    "Evasion Heatmap",
-                    "Latency",
-                    "False Alarms",
-                    "Rule Diff",
-                    "Lab Runs",
-                    "Fixtures",
-                    "Captured Events",
-                ]
-            )
-            with analytics_tabs[0]:
+            report_view = st.selectbox("Report view", [
+                "Overview", "Variants", "Evasion heatmap", "Latency", "False alarms",
+                "Rule comparison", "Lab runs", "Fixtures", "Captured events",
+            ])
+            if report_view == "Overview":
                 _overview(str(db_path), ruleset, run_id)
-            with analytics_tabs[1]:
+            elif report_view == "Variants":
                 _variants(str(db_path), ruleset, run_id)
-            with analytics_tabs[2]:
+            elif report_view == "Evasion heatmap":
                 _heatmap(str(db_path), ruleset, run_id)
-            with analytics_tabs[3]:
+            elif report_view == "Latency":
                 _latency(str(db_path), ruleset, run_id)
-            with analytics_tabs[4]:
+            elif report_view == "False alarms":
                 _false_alarms(str(db_path), ruleset, run_id)
-            with analytics_tabs[5]:
+            elif report_view == "Rule comparison":
                 _rule_diff(str(db_path))
-            with analytics_tabs[6]:
+            elif report_view == "Lab runs":
                 _lab(str(db_path), run_id)
-            with analytics_tabs[7]:
+            elif report_view == "Fixtures":
                 _fixtures(str(db_path), ruleset)
-            with analytics_tabs[8]:
+            else:
                 _captured_events(str(db_path))
 
     # --------------------------------------------------------------------------
     # TAB 5: Interactive Command Console (CLI into Website)
     # --------------------------------------------------------------------------
-    with main_tabs[4]:
+    with console_tab:
         st.header("Interactive CLI Command Console")
         st.markdown(
             "Execute Identity Shield CLI diagnostic and operations commands directly "
@@ -1151,15 +1094,15 @@ def main() -> None:
         st.subheader("Quick Actions")
         qa1, qa2, qa3, qa4, qa5 = st.columns(5)
         run_cmd_text = None
-        if qa1.button("🩺 Lab Doctor"):
+        if qa1.button("Lab Doctor"):
             run_cmd_text = "lab doctor"
-        if qa2.button("🔍 Lab Census"):
+        if qa2.button("Lab Census"):
             run_cmd_text = "lab census"
-        if qa3.button("🛡️ Replay Rules"):
+        if qa3.button("Replay Rules"):
             run_cmd_text = f"replay --ruleset {ruleset} --db {db_path}"
-        if qa4.button("⚡ Preflight T1530"):
+        if qa4.button("Preflight T1530"):
             run_cmd_text = "runner preflight --variant-id T1530-ofat-000 --synthetic"
-        if qa5.button("📊 Generate Report"):
+        if qa5.button("Generate Report"):
             run_cmd_text = f"analyse report --db {db_path}"
 
         custom_cmd = st.text_input(
@@ -1168,7 +1111,7 @@ def main() -> None:
             placeholder="e.g. runner campaign --synthetic --yes --technique T1530",
         )
 
-        if st.button("▶ Run Command", type="primary") and custom_cmd:
+        if st.button("Run Command", type="primary") and custom_cmd:
             parsed = shlex.split(custom_cmd)
             # Strip leading 'identity-shield' if typed
             if parsed and parsed[0] == "identity-shield":

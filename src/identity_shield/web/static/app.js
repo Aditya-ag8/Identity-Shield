@@ -3,7 +3,6 @@
 const STATE = {
   view: "overview",
   app: null,
-  analytics: null,
   overviewCloud: "all",
   selectedRuleset: "baseline-v1",
   selectedRunId: "",
@@ -16,6 +15,9 @@ const STATE = {
   varFilterTech: "",
   varFilterSet: "",
   campCloud: "all",
+  campMode: "synthetic",
+  campExpanded: false,
+  varRunBusy: false,
   rulesData: null,
   rulesTab: "rules",
   showAddRule: false,
@@ -56,6 +58,9 @@ const STATE = {
   activeJobId: null,
   jobLines: [],
   jobStatus: "idle",
+  jobProgress: { completed: 0, total: 0, succeeded: 0, detected: 0, evaded: 0, failed: 0, detection_rate: 0 },
+  jobSeries: [],
+  lastRunId: "",
   closedLoopMode: "both",
   closedLoopCloud: "all",
   closedLoopPreview: null,
@@ -489,6 +494,257 @@ function pct(val) {
   return `${(Number(val) * 100).toFixed(1)}%`;
 }
 
+/* ------------------------------------------------------------------ */
+/* Zero-Dependency Crisp SVG Outcome & Real-Time Streaming Charts     */
+/* ------------------------------------------------------------------ */
+
+function renderBarChartSvg(items, { targetRatio = null, valueLabel = "Rate", emptyText = "No chart data yet." } = {}) {
+  if (!items || !items.length) {
+    return `<div class="muted-text small-text" style="padding:26px 8px;text-align:center">${esc(emptyText)}</div>`;
+  }
+  const rows = items.slice(0, 14);
+  const labelW = 165;
+  const barW = 360;
+  const rightW = 92;
+  const rowH = 26;
+  const topPad = 14;
+  const totalW = labelW + barW + rightW;
+  const totalH = topPad + rows.length * rowH + 18;
+  const targetX = targetRatio !== null ? labelW + Math.round(Math.max(0, Math.min(1, targetRatio)) * barW) : null;
+
+  const gridLines = [0, 0.25, 0.5, 0.75, 1.0].map((tick) => {
+    const x = labelW + Math.round(tick * barW);
+    return `
+      <line x1="${x}" y1="${topPad - 4}" x2="${x}" y2="${totalH - 18}" stroke="#e5e9f0" stroke-width="1"/>
+      <text x="${x}" y="${totalH - 4}" text-anchor="middle" font-size="10" fill="#818b98">${Math.round(tick * 100)}%</text>
+    `;
+  }).join("");
+
+  const bars = rows.map((it, idx) => {
+    const y = topPad + idx * rowH;
+    const ratio = Math.max(0, Math.min(1, Number(it.ratio || 0)));
+    const w = Math.max(ratio > 0 ? 3 : 0, Math.round(ratio * barW));
+    const fill = it.color || "var(--ok)";
+    return `
+      <g class="svg-bar">
+        <title>${esc(it.tooltip || `${it.label}: ${(ratio * 100).toFixed(1)}%`)}</title>
+        <text x="4" y="${y + 14}" font-size="11.5" fill="#1f2328">${esc(String(it.label).slice(0, 24))}</text>
+        <rect x="${labelW}" y="${y + 2}" width="${barW}" height="15" rx="3" fill="#f1f3f5"/>
+        <rect x="${labelW}" y="${y + 2}" width="${w}" height="15" rx="3" fill="${fill}"/>
+        <text x="${labelW + barW + 8}" y="${y + 13.5}" font-size="11" fill="#1f2328">${esc(it.meta || `${(ratio * 100).toFixed(1)}%`)}</text>
+      </g>
+    `;
+  }).join("");
+
+  const targetLineHtml = targetX !== null
+    ? `<line x1="${targetX}" y1="${topPad - 4}" x2="${targetX}" y2="${totalH - 18}" stroke="#9a6700" stroke-width="1.5" stroke-dasharray="4 3"/>`
+    : "";
+
+  return `
+    <svg class="chart-svg" viewBox="0 0 ${totalW} ${totalH}" role="img" aria-label="${esc(valueLabel)} Chart">
+      ${gridLines}
+      ${bars}
+      ${targetLineHtml}
+    </svg>
+  `;
+}
+
+function renderLiveCampaignSvg(progress, series) {
+  const pts = (series || []).slice(-80);
+  if (!pts.length) {
+    return `<div class="muted-text small-text" style="padding:26px 8px;text-align:center">Live trial execution bars &amp; cumulative detection rate trend appear here in real time while a campaign runs.</div>`;
+  }
+  const w = 780;
+  const h = 158;
+  const left = 44;
+  const rightPad = 14;
+  const plotW = w - left - rightPad;
+  const plotH = 112;
+  const baseY = 128;
+
+  const grid = [0, 25, 50, 75, 100].map((v) => {
+    const y = baseY - (v / 100) * plotH;
+    return `<line x1="${left}" y1="${y}" x2="${left + plotW}" y2="${y}" stroke="#e5e9f0" stroke-width="1"/><text x="${left - 6}" y="${y + 3.5}" text-anchor="end" font-size="10" fill="#818b98">${v}%</text>`;
+  }).join("");
+
+  const slotW = plotW / Math.max(pts.length, 1);
+  const bw = Math.max(3, Math.min(18, slotW * 0.72));
+  const bars = pts.map((pt, idx) => {
+    const x = left + idx * slotW + (slotW - bw) / 2;
+    const color = pt.status === "detected" ? "var(--ok)" : pt.status === "evaded" ? "#cf222e" : pt.status === "benign" ? "#59636e" : "#d0d7de";
+    const bh = pt.status === "detected" || pt.status === "evaded" ? 40 : 18;
+    return `<rect class="svg-bar" x="${x.toFixed(1)}" y="${baseY - bh}" width="${bw.toFixed(1)}" height="${bh}" rx="2" fill="${color}" opacity="0.28"><title>#${pt.index} ${esc(pt.variant_id)} (${esc(pt.status.toUpperCase())}) — Live Det Rate: ${pt.detection_rate}%</title></rect>`;
+  }).join("");
+
+  const polyPts = pts.map((pt, idx) => {
+    const x = left + idx * slotW + slotW / 2;
+    const y = baseY - (Math.max(0, Math.min(100, Number(pt.detection_rate || 0))) / 100) * plotH;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(" ");
+
+  const dots = pts.map((pt, idx) => {
+    const x = left + idx * slotW + slotW / 2;
+    const y = baseY - (Math.max(0, Math.min(100, Number(pt.detection_rate || 0))) / 100) * plotH;
+    const color = pt.status === "detected" ? "var(--ok)" : pt.status === "evaded" ? "#cf222e" : "#818b98";
+    return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3" fill="${color}"><title>#${pt.index} ${esc(pt.variant_id)}: ${pt.status.toUpperCase()} · Cumulative ${pt.detection_rate}%</title></circle>`;
+  }).join("");
+
+  return `
+    <svg class="chart-svg" viewBox="0 0 ${w} ${h}">
+      ${grid}
+      ${bars}
+      <polyline fill="none" stroke="#1f2328" stroke-width="2" points="${polyPts}"/>
+      ${dots}
+      <text x="${left}" y="${h - 6}" font-size="10.5" fill="#59636e">Trial #${pts[0].index}</text>
+      <text x="${left + plotW}" y="${h - 6}" text-anchor="end" font-size="10.5" fill="#59636e">Trial #${pts[pts.length - 1].index} (${esc((progress || {}).detection_rate ?? pts[pts.length - 1].detection_rate)}% detected)</text>
+    </svg>
+  `;
+}
+
+function renderLiveProxyTimelineSvg(events, threshold = 70) {
+  const pts = (events || []).slice(0, 50).reverse();
+  if (!pts.length) {
+    return `<div class="muted-text small-text" style="padding:26px 8px;text-align:center">Start Proxy or send a probe to watch Risk Scores stream live in real time.</div>`;
+  }
+  const w = 640;
+  const h = 158;
+  const left = 40;
+  const plotW = w - left - 14;
+  const plotH = 112;
+  const baseY = 128;
+
+  const grid = [0, 50, 100].map((v) => {
+    const y = baseY - (v / 100) * plotH;
+    return `<line x1="${left}" y1="${y}" x2="${left + plotW}" y2="${y}" stroke="#e5e9f0" stroke-width="1"/><text x="${left - 6}" y="${y + 3.5}" text-anchor="end" font-size="10" fill="#818b98">${v}</text>`;
+  }).join("");
+
+  const thrY = baseY - (Math.max(0, Math.min(100, Number(threshold || 70))) / 100) * plotH;
+  const slotW = plotW / Math.max(pts.length, 1);
+  const bw = Math.max(4, Math.min(16, slotW * 0.7));
+  const bars = pts.map((ev, idx) => {
+    const score = Math.max(4, Math.min(100, Number(ev.risk_score || 0)));
+    const bh = (score / 100) * plotH;
+    const x = left + idx * slotW + (slotW - bw) / 2;
+    const act = ev.action_taken || "allowed";
+    const fill = act === "blocked" ? "#cf222e" : act === "alerted" ? "#9a6700" : "var(--ok)";
+    return `<rect class="svg-bar" x="${x.toFixed(1)}" y="${(baseY - bh).toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="2" fill="${fill}"><title>${esc((ev.cloud_provider || "").toUpperCase())} ${esc(ev.operation || ev.path)} — Risk ${Number(ev.risk_score || 0).toFixed(0)} (${esc(act)})</title></rect>`;
+  }).join("");
+
+  return `
+    <svg class="chart-svg" viewBox="0 0 ${w} ${h}">
+      ${grid}
+      ${bars}
+      <line x1="${left}" y1="${thrY.toFixed(1)}" x2="${left + plotW}" y2="${thrY.toFixed(1)}" stroke="#cf222e" stroke-width="1.2" stroke-dasharray="4 3"/>
+      <text x="${left + plotW - 2}" y="${(thrY - 4).toFixed(1)}" text-anchor="end" font-size="9.5" fill="#cf222e">Block Threshold (${threshold})</text>
+      <text x="${left}" y="${h - 6}" font-size="10.5" fill="#59636e">Oldest (${pts.length} reqs shown)</text>
+      <text x="${left + plotW}" y="${h - 6}" text-anchor="end" font-size="10.5" fill="#59636e">Latest Request</text>
+    </svg>
+  `;
+}
+
+function renderCloudDecisionChartSvg(events) {
+  const counts = { aws: { a: 0, w: 0, b: 0 }, gcp: { a: 0, w: 0, b: 0 }, azure: { a: 0, w: 0, b: 0 }, web: { a: 0, w: 0, b: 0 } };
+  for (const ev of (events || [])) {
+    const cp = (ev.cloud_provider || "unknown").toLowerCase();
+    const key = cp === "aws" || cp === "gcp" || cp === "azure" ? cp : "web";
+    if (ev.action_taken === "blocked") counts[key].b += 1;
+    else if (ev.action_taken === "alerted") counts[key].w += 1;
+    else counts[key].a += 1;
+  }
+  const items = [
+    { label: "AWS API", ...counts.aws },
+    { label: "GCP API", ...counts.gcp },
+    { label: "Azure API", ...counts.azure },
+    { label: "Web App / HTTP", ...counts.web },
+  ];
+  const maxTotal = Math.max(1, ...items.map((it) => it.a + it.w + it.b));
+  const w = 440;
+  const h = 158;
+  const labelW = 108;
+  const barW = 265;
+  const rowH = 30;
+  const topPad = 16;
+
+  const rows = items.map((it, idx) => {
+    const y = topPad + idx * rowH;
+    const tot = it.a + it.w + it.b;
+    const aw = Math.round((it.a / maxTotal) * barW);
+    const ww = Math.round((it.w / maxTotal) * barW);
+    const bw = Math.round((it.b / maxTotal) * barW);
+    return `
+      <text x="2" y="${y + 15}" font-size="11.5" fill="#1f2328">${esc(it.label)}</text>
+      <rect x="${labelW}" y="${y + 2}" width="${barW}" height="17" rx="3" fill="#f1f3f5"/>
+      ${aw ? `<rect x="${labelW}" y="${y + 2}" width="${aw}" height="17" fill="var(--ok)"><title>Allowed: ${it.a}</title></rect>` : ""}
+      ${ww ? `<rect x="${labelW + aw}" y="${y + 2}" width="${ww}" height="17" fill="#9a6700"><title>Alerted: ${it.w}</title></rect>` : ""}
+      ${bw ? `<rect x="${labelW + aw + ww}" y="${y + 2}" width="${bw}" height="17" fill="#cf222e"><title>Blocked: ${it.b}</title></rect>` : ""}
+      <text x="${labelW + barW + 8}" y="${y + 14.5}" font-size="11" fill="#59636e">${tot} (${it.w + it.b} hits)</text>
+    `;
+  }).join("");
+
+  return `<svg class="chart-svg" viewBox="0 0 ${w} ${h}">${rows}</svg>`;
+}
+
+function downloadBlobFile(content, filename, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+async function openOutcomeReportDrawer({ runId = "", ruleset = "baseline-v1", improved = "improved-v1", cloudProvider = "all" } = {}) {
+  try {
+    const qs = new URLSearchParams({ ruleset, improved });
+    if (runId) qs.set("run_id", runId);
+    if (cloudProvider && cloudProvider !== "all") qs.set("cloud_provider", cloudProvider);
+    const rep = await api(`/api/reports/outcome?${qs.toString()}`);
+    STATE.lastOutcomeReport = rep;
+    const sum = rep.summary || {};
+    const ov = sum.overall || {};
+    const techs = Object.entries(sum.techniques || {}).map(([tid, r]) => ({
+      label: tid,
+      ratio: Number(r.detection_rate || 0),
+      color: Number(r.detection_rate || 0) >= 0.8 ? "var(--ok)" : "#cf222e",
+      meta: `${r.detected}/${r.valid} (${pct(r.detection_rate)})`,
+    }));
+
+    openDrawer(
+      "ATTACK OUTCOMES REPORT",
+      `${rep.cloud_provider === "all" ? "All Clouds" : String(rep.cloud_provider).toUpperCase()} · ${rep.run_id || "All Runs"}`,
+      `
+        <div class="form-grid">
+          <div class="row-flex">
+            <button type="button" class="btn btn-primary btn-sm" id="rep-dl-html">Download Printable HTML</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="rep-dl-md">Download Markdown (.md)</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="rep-dl-json">Download JSON</button>
+          </div>
+          <div class="grid grid-4">
+            <div class="kpi"><div class="kpi-label">Detection Rate</div><div class="kpi-value mono">${pct(ov.detection_rate)}</div></div>
+            <div class="kpi"><div class="kpi-label">Evasion Rate</div><div class="kpi-value mono">${pct(ov.evasion_rate)}</div></div>
+            <div class="kpi"><div class="kpi-label">Valid / Run</div><div class="kpi-value mono">${ov.valid ?? 0} / ${ov.attempted ?? 0}</div></div>
+            <div class="kpi"><div class="kpi-label">Evaded</div><div class="kpi-value mono">${ov.evaded ?? 0}</div></div>
+          </div>
+          <div class="card" style="padding:12px">
+            <h4 class="card-title" style="margin-bottom:8px">Detection Rate by Technique</h4>
+            ${renderBarChartSvg(techs, { targetRatio: 0.8, valueLabel: "Technique Detection" })}
+          </div>
+          <details class="fold" open>
+            <summary>Markdown Summary Preview</summary>
+            <pre class="terminal" style="max-height:360px">${esc(rep.markdown || "")}</pre>
+          </details>
+        </div>
+      `
+    );
+    document.getElementById("rep-dl-html").onclick = () => downloadBlobFile(rep.html || "", `identity-shield-report-${rep.cloud_provider || "all"}.html`, "text/html");
+    document.getElementById("rep-dl-md").onclick = () => downloadBlobFile(rep.markdown || "", `identity-shield-report-${rep.cloud_provider || "all"}.md`, "text/markdown");
+    document.getElementById("rep-dl-json").onclick = () => downloadBlobFile(JSON.stringify(rep, null, 2), `identity-shield-report-${rep.cloud_provider || "all"}.json`, "application/json");
+  } catch (err) {
+    toast(err.message, "err");
+  }
+}
+
 function toCamelEvent(snakeOp) {
   return String(snakeOp || "")
     .split("_")
@@ -662,9 +918,8 @@ function updateHeaderAndSidebar() {
   if (!s) return;
 
   const db = s.db || {};
-  const dbName = db.path ? db.path.split(/[\\/]/).pop() : "identity_shield.db";
   document.getElementById("sidebar-db-counts").textContent =
-    `${dbName} · ${db.runs || 0}r · ${db.events || 0}e${db.proxy_events ? ` · ${db.proxy_events}p` : ""}`;
+    `${db.runs || 0} runs · ${db.events || 0} events`;
   const dot = document.getElementById("sidebar-db-dot");
   dot.className = db.exists ? (db.events > 0 || db.proxy_events > 0 ? "dot" : "dot warn") : "dot err";
 
@@ -736,12 +991,30 @@ function closeProxyStream() {
   }
 }
 
+function setNavigationOpen(open) {
+  const menu = document.getElementById("menu-toggle");
+  document.getElementById("app-navigation").classList.toggle("nav-open", open);
+  document.querySelector(".nav-scrim").hidden = !open;
+  menu.setAttribute("aria-expanded", String(open));
+  if (open) document.querySelector(".nav-item.active")?.focus();
+}
+
 async function navigate(view) {
+  const menu = document.getElementById("menu-toggle");
+  if (menu.getAttribute("aria-expanded") === "true") {
+    setNavigationOpen(false);
+    menu.focus();
+  }
+  document.getElementById("status-menu").open = false;
+  window.scrollTo(0, 0);
   if (STATE.view === "proxy" && view !== "proxy") closeProxyStream();
   STATE.view = view;
   document.getElementById("topbar-title").textContent = VIEW_TITLES[view] || view;
   document.querySelectorAll(".nav-item").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.view === view);
+    const current = btn.dataset.view === view;
+    btn.classList.toggle("active", current);
+    if (current) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
   });
   await renderCurrentView();
 }
@@ -819,254 +1092,209 @@ async function renderCurrentView() {
 /* 1. Overview                                                        */
 /* ------------------------------------------------------------------ */
 
-async function renderOverview(root) {
-  const qs = new URLSearchParams({ ruleset: STATE.selectedRuleset });
-  if (STATE.selectedRunId) qs.set("run_id", STATE.selectedRunId);
-  if (STATE.overviewCloud && STATE.overviewCloud !== "all") qs.set("cloud_provider", STATE.overviewCloud);
-  STATE.analytics = await api(`/api/analytics?${qs.toString()}`);
+const tallOverview = window.matchMedia("(min-width: 821px) and (min-height: 850px)");
 
-  const a = STATE.analytics;
+function updateTechniqueRows() {
+  const toggle = document.getElementById("toggle-techniques");
+  if (!toggle) return;
+  const rows = document.getElementById("coverage-rows").rows;
+  const limit = tallOverview.matches ? 10 : 5;
+  const expanded = toggle.getAttribute("aria-expanded") === "true";
+  Array.from(rows).forEach((row, index) => { row.hidden = !expanded && index >= limit; });
+  toggle.hidden = rows.length <= limit;
+  toggle.textContent = expanded ? "Show fewer techniques" : `Show all ${rows.length} techniques`;
+}
+
+async function renderOverview(root) {
   const db = STATE.app.db || {};
-  const conns = STATE.app.connections || {};
-  const awsConn = conns.aws || STATE.app.connection || {};
-  const gcpConn = conns.gcp || {};
-  const azConn = conns.azure || {};
-  const connectedCount = [awsConn.connected, gcpConn.connected, azConn.connected].filter(Boolean).length;
-  const res = STATE.app.resources || {};
+  const isEmpty = !db.runs && !db.events;
+  const cloud = STATE.overviewCloud;
+  const runId = STATE.selectedRunId;
+  const ruleset = STATE.selectedRuleset;
+  const qs = new URLSearchParams({ ruleset });
+  if (runId) qs.set("run_id", runId);
+  if (cloud !== "all") qs.set("cloud_provider", cloud);
+  const a = await api(`/api/analytics?${qs}`);
+  if (STATE.view !== "overview" || runId !== STATE.selectedRunId ||
+      ruleset !== STATE.selectedRuleset || cloud !== STATE.overviewCloud) return;
+
   const summary = a.summary || {};
   const overall = summary.overall || {};
-  const prov = summary.provenance || {};
   const gates = a.gates || {};
-  const targetMeta = [
-    res.data_bucket ? `AWS:${res.data_bucket}` : "",
-    res.gcp_project_id ? `GCP:${res.gcp_project_id}` : "",
-    res.azure_subscription_id ? `AZ:${String(res.azure_subscription_id).slice(0, 8)}` : "",
-  ].filter(Boolean).join(" · ") || "Default";
+  const minGate = gates.detection_rate?.threshold ?? 0.8;
+  const fa = a.false_alarms || {};
+  const prov = summary.provenance || {};
+  const counts = a.cloud_event_counts || {};
+  const cloudNames = { all: "All clouds", aws: "AWS", gcp: "GCP", azure: "Azure" };
+  const number = value => Number(value || 0).toLocaleString();
+  const option = (value, label, current) =>
+    `<option value="${esc(value)}" ${value === current ? "selected" : ""}>${esc(label)}</option>`;
+  const techniques = Object.entries(summary.techniques || {});
+  const techniqueNames = new Map((a.trials || []).map(t => [t.technique_id, t.technique_name]));
+  const source = [
+    prov.synthetic_trials ? `${number(prov.synthetic_trials)} synthetic` : "",
+    prov.live_trials ? `${number(prov.live_trials)} live` : "",
+  ].filter(Boolean).join(" · ");
+  const filterText = [cloudNames[cloud], a.ruleset || ruleset, runId || "All runs"].join(" / ");
+  const filterOpen = root.querySelector("#overview-filters")?.open;
+  const focusedFilter = document.activeElement?.closest("#overview-filters select")?.id;
 
-  const stepBar = `
-    <div class="step-bar">
-      <div class="step-item" data-goto="connections">
-        <div><span class="step-num">1</span><span class="step-label">Cloud Connections</span></div>
-        <span class="badge ${connectedCount > 0 ? "ok" : "warn"}">${connectedCount}/3 Online</span>
+  const filters = `
+    <details class="overview-filters" id="overview-filters" ${filterOpen ? "open" : ""}>
+      <summary>Filters</summary>
+      <div class="filter-fields">
+        <label class="field">Cloud<select id="analytics-cloud">${Object.entries(cloudNames).map(([v, l]) => option(v, l, cloud)).join("")}</select></label>
+        <label class="field">Ruleset<select id="analytics-ruleset">${(a.available_rulesets?.length ? a.available_rulesets : [ruleset]).map(v => option(v, v, a.ruleset || ruleset)).join("")}</select></label>
+        <label class="field">Run<select id="analytics-run">${option("", "All runs", runId)}${(db.run_list || []).map(r => option(r.run_id, `${r.run_id} (${r.synthetic ? "synthetic" : "live"})`, runId)).join("")}</select></label>
       </div>
-      <div class="step-item" data-goto="lab">
-        <div><span class="step-num">2</span><span class="step-label">Multi-Cloud Targets</span></div>
-        <span class="step-meta mono">${esc(targetMeta)}</span>
-      </div>
-      <div class="step-item" data-goto="variants">
-        <div><span class="step-num">3</span><span class="step-label">Variants</span></div>
-        <span class="step-meta mono">${db.variants || 0}</span>
-      </div>
-      <div class="step-item" data-goto="campaigns">
-        <div><span class="step-num">4</span><span class="step-label">Campaigns &amp; SIEM</span></div>
-        <span class="step-meta mono">${db.runs || 0}r · ${db.events || 0}e</span>
-      </div>
+    </details>`;
+
+  const metrics = `
+    <dl class="summary-metrics">
+      <div><dt>Detection rate</dt><dd>${overall.valid ? pct(overall.detection_rate) : "—"}</dd>
+        <small>${overall.valid ? `${number(overall.detected)} of ${number(overall.valid)} trials detected` : "Awaiting valid trials"}</small></div>
+      <div><dt>Valid trials</dt><dd>${number(overall.valid)}</dd>
+        <small>${number(overall.invalid_or_unverified)} invalid or unverified</small></div>
+      <div><dt>False alarm rate</dt><dd>${fa.trials ? pct(fa.rate) : "—"}</dd>
+        <small>${fa.trials ? `${number(fa.alerted)} of ${number(fa.trials)} benign trials` : "No benign trials"}${cloud !== "all" ? " · All clouds" : ""}</small></div>
+    </dl>`;
+
+  const coverageRow = ([id, row]) => {
+    const name = techniqueNames.get(id);
+    const rate = row.valid ? pct(row.detection_rate) : "—";
+    return `<tr>
+      <td><button class="technique-link" data-inspect-tech="${esc(id)}">${esc(name || id)}</button>${name ? `<small>${esc(id)}</small>` : ""}</td>
+      <td class="technique-id">${esc(id)}</td>
+      <td>${number(row.detected)} / ${number(row.valid)}</td>
+      <td><div class="rate-cell"><span class="rate-track" aria-hidden="true"><span style="width:${pct(row.detection_rate)}"></span></span><span class="rate-value">${rate}</span></div></td>
+    </tr>`;
+  };
+  const coverage = `
+    <section class="overview-section">
+      <div class="section-heading"><h2>Technique coverage</h2><span class="section-note">${number(techniques.length)} techniques</span></div>
+      ${techniques.length ? `
+        <div class="coverage-scroll"><table class="coverage-table">
+          <thead><tr><th scope="col">Technique</th><th scope="col" class="technique-id">Technique ID</th><th scope="col">Detected / valid</th><th scope="col">Detection rate</th></tr></thead>
+          <tbody id="coverage-rows">${techniques.map(coverageRow).join("")}</tbody>
+        </table></div>
+        <button class="text-button" id="toggle-techniques" aria-expanded="false" aria-controls="coverage-rows" hidden>Show all techniques</button>`
+        : `<p class="empty-note">No campaign trials match this selection.${db.events ? ` <button class="text-button inline" data-goto="logs">View collected logs</button>` : ""}</p>`}
+    </section>`;
+
+  const factorRows = Object.entries(summary.factor_levels || {}).flatMap(([factor, levels]) =>
+    Object.entries(levels).map(([level, row]) => ({ factor, level, ...row }))
+  ).sort((x, y) => y.evasion_rate - x.evasion_rate);
+  const paired = a.paired;
+  const advanced = `<details class="overview-detail">
+    <summary>Detailed analysis</summary>
+    <div class="detail-content">
+      <section><h3>Thresholds</h3><dl class="data-list">
+        <div><dt>Detection target</dt><dd>At least ${pct(minGate)}</dd></div>
+        <div><dt>False alarm limit</dt><dd>At most ${pct(gates.false_alarm_rate?.threshold)}</dd></div>
+        <div><dt>Ingest latency, p95${cloud !== "all" ? " · All clouds" : ""}</dt><dd>${gates.ingest_latency_ms?.actual == null ? "No live timings" : `${number(Math.round(gates.ingest_latency_ms.actual))} ms`} · Target ≤ ${number(gates.ingest_latency_ms?.threshold)} ms</dd></div>
+      </dl></section>
+      ${paired?.pairs ? `<section><h3>Ruleset comparison</h3>
+        <p class="section-note">${number(paired.pairs)} paired trials · McNemar p = ${esc(Number(paired.mcnemar.p_value).toPrecision(3))}</p>
+        <dl class="data-list">
+          <div><dt>${esc(paired.baseline_ruleset)}</dt><dd>${pct(paired.baseline_detection_rate)}</dd></div>
+          <div><dt>${esc(paired.improved_ruleset)}</dt><dd>${pct(paired.improved_detection_rate)}</dd></div>
+          <div><dt>Change in detection</dt><dd>${paired.delta > 0 ? "+" : ""}${(paired.delta * 100).toFixed(1)} percentage points</dd></div>
+        </dl></section>` : ""}
+      ${factorRows.length ? `<section><h3>Misses by variant factor</h3>
+        <div class="table-wrap factor-table"><table><thead><tr><th>Factor</th><th>Level</th><th>Detected / valid</th><th>Miss rate</th></tr></thead>
+        <tbody>${factorRows.map(r => `<tr><td>${esc(r.factor)}</td><td>${esc(r.level)}</td><td>${number(r.detected)} / ${number(r.n)}</td><td>${pct(r.evasion_rate)}</td></tr>`).join("")}</tbody></table></div></section>` : ""}
+      <div><button class="btn btn-secondary" id="btn-export-analytics">Export analytics JSON</button></div>
     </div>
-  `;
+  </details>`;
 
-  if (!db.runs) {
-    root.innerHTML = `
-      ${stepBar}
-      <div class="empty-box">
-        <h2 style="margin:0 0 8px;font-size:17px">Ready for Multi-Cloud SIEM &amp; Detection Validation</h2>
-        <p class="muted-text" style="max-width:560px;margin:0 auto 18px">
-          Run an offline sample across AWS, GCP, or Azure to verify Sigma &amp; behavioral rules, or connect your cloud accounts &amp; organizations to ingest live audit logs.
-        </p>
-        <div class="row-flex" style="justify-content:center;flex-wrap:wrap">
-          <button class="btn btn-primary" data-quick-sample="T1530" data-quick-rs="baseline-v1">Sample AWS (T1530)</button>
-          <button class="btn btn-primary" data-quick-sample="T1098.GCP01" data-quick-rs="multicloud-v1">Sample GCP (T1098.GCP01)</button>
-          <button class="btn btn-primary" data-quick-sample="T1555.AZ06" data-quick-rs="multicloud-v1">Sample Azure (T1555.AZ06)</button>
-          <button class="btn btn-secondary" data-goto="connections">Connect Clouds</button>
-        </div>
-      </div>
-    `;
-    root.querySelectorAll("[data-quick-sample]").forEach((btn) => {
-      btn.onclick = async () => {
-        const job = await api("/api/campaigns/run", {
-          method: "POST",
-          body: JSON.stringify({
-            synthetic: true,
-            techniques: [btn.dataset.quickSample],
-            ruleset: btn.dataset.quickRs || "multicloud-v1",
-            sets: ["baseline", "ofat", "pairwise"],
-          }),
-        });
-        toast(`Started ${btn.dataset.quickSample} sample`);
-        await navigate("campaigns");
-        attachJobStream(job.job_id);
-      };
-    });
-    return;
+  const activity = `<details class="overview-detail">
+    <summary>Workspace activity</summary>
+    <div class="detail-content"><dl class="data-list">
+      ${["aws", "gcp", "azure"].map(v => `<div><dt>${cloudNames[v]} events</dt><dd>${number(counts[v])}</dd></div>`).join("")}
+      <div><dt>Rule alerts</dt><dd>${number(db.alerts)}</dd></div>
+      <div><dt>Behavioral alerts</dt><dd>${number(db.dynamic_alerts)}</dd></div>
+    </dl><div class="row-flex">
+      <button class="btn btn-secondary" data-goto="logs">View logs</button>
+      ${STATE.app.connections?.gcp?.connected ? `<button class="btn btn-secondary" id="btn-ov-live-gcp">Pull GCP logs</button>` : ""}
+    </div></div></details>`;
+
+  root.innerHTML = `<div class="overview-page">
+    ${isEmpty ? `<section class="overview-empty">
+      <h2>No campaign results yet</h2>
+      <p>Run an offline sample to see detection coverage, or connect a cloud account to collect audit logs.</p>
+      <form id="sample-form" class="sample-form">
+        <label class="field">Sample cloud<select name="technique">
+          <option value="T1530">AWS</option><option value="T1530.GCP01">GCP</option><option value="T1555.AZ06">Azure</option>
+        </select></label>
+        <button class="btn btn-primary" type="submit">Run offline sample</button>
+        <button class="text-button inline" type="button" data-goto="connections">Connect a cloud</button>
+      </form></section>` : `
+      <section class="overview-section">
+        <div class="section-heading"><div><h2>Detection summary</h2><p class="scope-line">${esc(filterText)}${source ? ` · ${esc(source)} trials` : ""}</p></div>
+          <div class="overview-actions">${filters}<button class="btn btn-primary" id="btn-ov-report">View report</button></div>
+        </div>${metrics}
+      </section>
+      ${coverage}
+      ${advanced}`}
+    ${activity}
+  </div>`;
+
+  bindNavigationClicks(root);
+  if (focusedFilter) document.getElementById(focusedFilter)?.focus();
+  const filterFields = { "analytics-cloud": "overviewCloud", "analytics-ruleset": "selectedRuleset", "analytics-run": "selectedRunId" };
+  for (const [id, key] of Object.entries(filterFields)) {
+    const field = document.getElementById(id);
+    if (field) field.onchange = () => {
+      STATE[key] = field.value;
+      renderOverview(root).catch(err => toast(err.message, "err"));
+    };
   }
-
-  const runOptions = [`<option value="">All runs (${(db.run_list || []).length})</option>`]
-    .concat(
-      (db.run_list || []).map(
-        (r) => `<option value="${esc(r.run_id)}" ${STATE.selectedRunId === r.run_id ? "selected" : ""}>${esc(r.run_id)} (${r.synthetic ? "synthetic" : "live"})</option>`
-      )
-    )
-    .join("");
-
-  const rsOptions = (a.available_rulesets || [])
-    .map((rs) => `<option value="${esc(rs)}" ${a.ruleset === rs ? "selected" : ""}>${esc(rs)}</option>`)
-    .join("");
-
-  const minGate = (gates.detection_rate || {}).threshold || 0.8;
-  const techRows = Object.entries(summary.techniques || {})
-    .map(([tid, row]) => {
-      const det = row.detection_rate;
-      const badge = det === null ? `<span class="badge">n/a</span>` : det >= minGate ? `<span class="badge ok">PASS</span>` : `<span class="badge err">FAIL</span>`;
-      return `
-        <tr class="clickable" data-inspect-tech="${esc(tid)}">
-          <td class="mono"><strong>${esc(tid)}</strong></td>
-          <td class="mono">${row.valid}</td>
-          <td class="mono">${row.detected}</td>
-          <td style="min-width:110px">
-            <div class="small-text mono">${pct(det)}</div>
-            <div class="bar-track"><div class="bar-fill" style="width:${(det || 0) * 100}%"></div></div>
-          </td>
-          <td>${badge}</td>
-        </tr>
-      `;
-    })
-    .join("");
-
-  const factorRows = [];
-  for (const [factor, levels] of Object.entries(summary.factor_levels || {})) {
-    for (const [lvl, entry] of Object.entries(levels)) {
-      factorRows.push(`
-        <tr>
-          <td class="mono">${esc(factor)}</td>
-          <td class="mono">${esc(lvl)}</td>
-          <td class="mono">${entry.detected}/${entry.n}</td>
-          <td class="mono">${pct(entry.evasion_rate)}</td>
-        </tr>
-      `);
-    }
+  const all = document.getElementById("toggle-techniques");
+  if (all) {
+    updateTechniqueRows();
+    all.onclick = () => {
+      all.setAttribute("aria-expanded", String(all.getAttribute("aria-expanded") !== "true"));
+      updateTechniqueRows();
+    };
   }
-
-  const gateCard = (g, label, fmt) => {
-    const badge = g.passed === null ? `<span class="badge">n/a</span>` : g.passed ? `<span class="badge ok">PASS</span>` : `<span class="badge err">FAIL</span>`;
-    return `
-      <div class="kpi">
-        <div class="space-between"><span class="kpi-label">${label}</span>${badge}</div>
-        <div class="kpi-value mono">${g.actual === null ? "n/a" : fmt(g.actual)}</div>
-        <div class="kpi-foot mono">Target: ${fmt(g.threshold)}</div>
-      </div>
-    `;
-  };
-
-  const scopeBadge = prov.synthetic_trials && !prov.live_trials
-    ? `<span class="badge warn">Synthetic (${prov.synthetic_trials} trials)</span>`
-    : prov.synthetic_trials
-      ? `<span class="badge warn">Mixed (${prov.live_trials} live / ${prov.synthetic_trials} synthetic)</span>`
-      : `<span class="badge ok">Live Cloud (${prov.live_trials} trials)</span>`;
-
-  root.innerHTML = `
-    ${stepBar}
-    <div class="card" style="margin-bottom:16px">
-      <div class="space-between">
-        <div class="row-flex">
-          <div class="field" style="width:125px">
-            <label>Cloud</label>
-            <select id="analytics-cloud">
-              <option value="all" ${(STATE.overviewCloud || "all") === "all" ? "selected" : ""}>All Clouds</option>
-              <option value="aws" ${STATE.overviewCloud === "aws" ? "selected" : ""}>AWS</option>
-              <option value="gcp" ${STATE.overviewCloud === "gcp" ? "selected" : ""}>GCP</option>
-              <option value="azure" ${STATE.overviewCloud === "azure" ? "selected" : ""}>Azure</option>
-            </select>
-          </div>
-          <div class="field" style="width:180px">
-            <label>Ruleset</label>
-            <select id="analytics-ruleset">${rsOptions}</select>
-          </div>
-          <div class="field" style="width:230px">
-            <label>Run Filter</label>
-            <select id="analytics-run">${runOptions}</select>
-          </div>
-          <div style="padding-top:18px">${scopeBadge}</div>
-        </div>
-        <button class="btn btn-secondary btn-sm" id="btn-export-analytics">Export JSON</button>
-      </div>
-    </div>
-
-    <div class="grid grid-4" style="margin-bottom:16px">
-      ${gateCard(gates.detection_rate, "Detection Rate", pct)}
-      ${gateCard(gates.false_alarm_rate, "False Alarms", pct)}
-      ${gateCard(gates.ingest_latency_ms, "Ingest p95", (v) => `${Math.round(v)} ms`)}
-      <div class="kpi">
-        <div class="kpi-label">Valid Trials</div>
-        <div class="kpi-value mono">${overall.valid ?? 0}</div>
-        <div class="kpi-foot mono">Invalid: ${overall.invalid_or_unverified ?? 0}</div>
-      </div>
-    </div>
-
-    <div class="grid grid-2">
-      <div class="card">
-        <div class="card-header"><h3 class="card-title">Results by Technique</h3></div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Technique</th><th>Valid</th><th>Detected</th><th>Rate</th><th>Gate</th></tr></thead>
-            <tbody>${techRows || `<tr><td colspan="5" class="muted-text">No data</td></tr>`}</tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-header"><h3 class="card-title">Evasion by Factor</h3></div>
-        <div class="table-wrap" style="max-height:340px;overflow:auto">
-          <table>
-            <thead><tr><th>Factor</th><th>Level</th><th>Detected</th><th>Evasion</th></tr></thead>
-            <tbody>${factorRows.join("") || `<tr><td colspan="4" class="muted-text">No factor data</td></tr>`}</tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-
-    ${a.paired && a.paired.pairs ? `
-      <div class="card section-gap">
-        <div class="card-header">
-          <h3 class="card-title">Rule Comparison (baseline-v1 vs ${esc(a.compare_target || "improved-v1")})</h3>
-          <span class="badge info">p = ${Number(a.paired.mcnemar.p_value).toExponential(2)}</span>
-        </div>
-        <div class="grid grid-4">
-          <div class="kpi"><div class="kpi-label">Paired Trials</div><div class="kpi-value mono">${a.paired.pairs}</div></div>
-          <div class="kpi"><div class="kpi-label">Baseline</div><div class="kpi-value mono">${pct(a.paired.baseline_detection_rate)}</div></div>
-          <div class="kpi"><div class="kpi-label">Improved</div><div class="kpi-value mono">${pct(a.paired.improved_detection_rate)}</div></div>
-          <div class="kpi"><div class="kpi-label">Delta</div><div class="kpi-value mono">${a.paired.delta >= 0 ? "+" : ""}${(a.paired.delta * 100).toFixed(1)}%</div></div>
-        </div>
-      </div>
-    ` : ""}
-  `;
-
-  document.getElementById("analytics-cloud").onchange = (e) => {
-    STATE.overviewCloud = e.target.value;
-    renderOverview(root);
-  };
-  document.getElementById("analytics-ruleset").onchange = (e) => {
-    STATE.selectedRuleset = e.target.value;
-    renderOverview(root);
-  };
-  document.getElementById("analytics-run").onchange = (e) => {
-    STATE.selectedRunId = e.target.value;
-    renderOverview(root);
-  };
-  document.getElementById("btn-export-analytics").onclick = () => {
-    const blob = new Blob([JSON.stringify(STATE.analytics, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `identity-shield-${STATE.selectedRuleset}.json`;
-    link.click();
-    URL.revokeObjectURL(url);
-  };
-  root.querySelectorAll("[data-inspect-tech]").forEach((tr) => {
-    tr.onclick = () => {
-      const tid = tr.dataset.inspectTech;
-      const row = (summary.techniques || {})[tid];
-      if (row) openDrawer("TECHNIQUE METRICS", tid, `<pre class="terminal">${esc(JSON.stringify(row, null, 2))}</pre>`);
+  root.querySelectorAll("[data-inspect-tech]").forEach(btn => {
+    btn.onclick = () => {
+      const id = btn.dataset.inspectTech;
+      openDrawer("Technique metrics", techniqueNames.get(id) || id,
+        `<pre class="terminal">${esc(JSON.stringify(summary.techniques[id], null, 2))}</pre>`);
     };
   });
+  const report = document.getElementById("btn-ov-report");
+  if (report) report.onclick = () => openOutcomeReportDrawer({ runId, ruleset: a.ruleset, improved: a.compare_target, cloudProvider: cloud });
+  const download = document.getElementById("btn-export-analytics");
+  if (download) download.onclick = () => downloadBlobFile(JSON.stringify(a, null, 2), `identity-shield-${a.ruleset}.json`, "application/json");
+  const sample = document.getElementById("sample-form");
+  if (sample) sample.onsubmit = async e => {
+    e.preventDefault();
+    const button = sample.querySelector("[type=submit]");
+    button.disabled = true;
+    const technique = sample.elements.technique.value;
+    try {
+      const job = await api("/api/campaigns/run", { method: "POST", body: JSON.stringify({
+        synthetic: true, techniques: [technique], ruleset: technique === "T1530" ? "baseline-v1" : "multicloud-v1",
+        sets: ["baseline", "ofat", "pairwise"],
+      }) });
+      await navigate("campaigns");
+      attachJobStream(job.job_id);
+    } catch (err) { toast(err.message, "err"); }
+    finally { button.disabled = false; }
+  };
+  const pull = document.getElementById("btn-ov-live-gcp");
+  if (pull) pull.onclick = async () => {
+    pull.disabled = true;
+    try {
+      const out = await api("/api/clouds/pull", { method: "POST", body: JSON.stringify({ cloud_provider: "gcp", hours: 24, replay_rules: true }) });
+      await refreshGlobalState();
+      toast(`Pulled ${number(out.total_ingested)} GCP events`);
+      if (STATE.view === "overview") await renderOverview(root);
+    } catch (err) { toast(err.message, "err"); }
+    finally { pull.disabled = false; }
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1096,8 +1324,7 @@ async function renderConnections(root) {
     ? [descAws.role_arn, "arn:aws:iam::123456789012:role/IdentityShieldExecutionRole"]
     : ["arn:aws:iam::123456789012:role/IdentityShieldExecutionRole"];
 
-  const tpl = STATE.templatesData[STATE.templateTab] || { files: {} };
-  const fileHtml = Object.entries(tpl.files || {})
+  const templateFiles = () => Object.entries(STATE.templatesData[STATE.templateTab]?.files || {})
     .map(
       ([fname, content]) => `
       <div style="margin-bottom:12px">
@@ -1135,7 +1362,7 @@ async function renderConnections(root) {
           <div class="grid grid-2">
             <div class="field">
               <label>AWS Region</label>
-              ${comboHtml("conn-region", descAws.region || "eu-west-1", AWS_REGIONS, { mono: true })}
+              ${comboHtml("conn-region", descAws.region || "eu-west-1", AWS_REGIONS)}
             </div>
             <div class="field">
               <label>Scope</label>
@@ -1146,13 +1373,13 @@ async function renderConnections(root) {
             </div>
           </div>
           ${STATE.connMode === "profile"
-      ? `<div class="field"><label>AWS Profile</label>${comboHtml("conn-profile", descAws.profile_name || "default", profiles, { mono: true, placeholder: "default" })}</div>`
+      ? `<div class="field"><label>AWS Profile</label>${comboHtml("conn-profile", descAws.profile_name || "", profiles)}</div>`
       : STATE.connMode === "assume_role"
         ? `
-          <div class="field"><label>Target Role ARN</label>${comboHtml("conn-role-arn", descAws.role_arn || "", rolePresets, { mono: true, placeholder: "arn:aws:iam::ACCOUNT:role/RoleName" })}</div>
+          <div class="field"><label>Target Role ARN</label>${comboHtml("conn-role-arn", descAws.role_arn || "", rolePresets)}</div>
           <div class="grid grid-2">
-            <div class="field"><label>Base Profile</label>${comboHtml("conn-profile", descAws.profile_name || "default", profiles, { mono: true })}</div>
-            <div class="field"><label>External ID</label>${comboHtml("conn-external-id", descAws.external_id || "", ["identity-shield-ext"], { mono: true, placeholder: "Optional" })}</div>
+            <div class="field"><label>Base Profile</label>${comboHtml("conn-profile", descAws.profile_name || "", profiles)}</div>
+            <div class="field"><label>External ID</label>${comboHtml("conn-external-id", descAws.external_id || "", ["identity-shield-ext"])}</div>
           </div>`
         : STATE.connMode === "env_default"
           ? `<div class="notice info">Uses active process environment credentials (AWS_ACCESS_KEY_ID, AWS_WEB_IDENTITY_TOKEN_FILE, or host IAM role).</div>`
@@ -1224,29 +1451,35 @@ async function renderConnections(root) {
             </div>
             <div class="field">
               <label>Default Region</label>
-              ${comboHtml("gcp-region", descGcp.region || "us-central1", GCP_REGIONS, { mono: true })}
+              ${comboHtml("gcp-region", descGcp.region || "us-central1", GCP_REGIONS)}
             </div>
           </div>
           <div class="grid grid-2">
             <div class="field">
               <label>Project ID (Optional if auto-discovered)</label>
-              ${comboHtml("gcp-project-id", descGcp.project_id || "", gcpProjects, { mono: true, placeholder: "my-gcp-project" })}
+              ${comboHtml("gcp-project-id", descGcp.project_id || "", gcpProjects)}
             </div>
             <div class="field">
               <label>Organization ID (For Org SIEM)</label>
-              <input class="mono" id="gcp-org-id" value="${esc(descGcp.organization_id || "")}" placeholder="Optional (e.g. 123456789012)" />
+              <input id="gcp-org-id" value="${esc(descGcp.organization_id || "")}" />
             </div>
           </div>
           ${STATE.gcpConnMode === "gcloud_adc"
-      ? `<div class="field"><label>gcloud Configuration (Optional)</label>${comboHtml("gcp-gcloud-cfg", descGcp.gcloud_config || "", gcpConfigs, { mono: true, placeholder: "Active configuration" })}</div>`
+      ? `<div class="field"><label>gcloud Configuration (Optional)</label>${comboHtml("gcp-gcloud-cfg", descGcp.gcloud_config || "", gcpConfigs)}</div>`
       : STATE.gcpConnMode === "impersonate_sa"
-        ? `<div class="field"><label>Target Service Account Email</label><input class="mono" id="gcp-sa-email" value="${esc(descGcp.service_account || "")}" placeholder="identity-shield-siem@project.iam.gserviceaccount.com" /></div>`
+        ? `<div class="field"><label>Target Service Account Email</label><input id="gcp-sa-email" value="${esc(descGcp.service_account || "")}" /></div>`
         : STATE.gcpConnMode === "service_account_json"
-          ? `<div class="notice warn">Service account private key stays in backend RAM only and is never written to SQLite or disk.</div><div class="field"><label>Service Account Key JSON</label><textarea class="mono" id="gcp-sa-json" rows="4" placeholder='{"type":"service_account","project_id":"...","client_email":"...","private_key":"-----BEGIN PRIVATE KEY-----..."}'></textarea></div>`
+          ? `<div class="notice warn">Service account private key stays in backend RAM only and is never written to SQLite or disk.</div><div class="field"><label>Service Account Key JSON</label><textarea class="code-editor" id="gcp-sa-json" rows="4"></textarea></div>`
           : STATE.gcpConnMode === "workload_identity"
-            ? `<div class="field"><label>WIF Provider Audience</label><input class="mono" id="gcp-wif-aud" placeholder="//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/pool/providers/oidc" /></div><div class="field"><label>External OIDC Subject Token (RAM Only)</label><input class="mono" type="password" id="gcp-wif-tok" /></div>`
-            : `<div class="notice warn">OAuth token stays in backend memory for this session only.</div><div class="field"><label>GCP OAuth Access Token</label><input class="mono" type="password" id="gcp-token" placeholder="ya29...." /></div>`
+            ? `<div class="field"><label>WIF Provider Audience</label><input id="gcp-wif-aud" /></div><div class="field"><label>External OIDC Subject Token (RAM Only)</label><input type="password" id="gcp-wif-tok" /></div>`
+            : `<div class="notice warn">OAuth token stays in backend memory for this session only.</div><div class="field"><label>GCP OAuth Access Token</label><input type="password" id="gcp-token" /></div>`
     }
+          <div class="field">
+            <label class="check-pill">
+              <input type="checkbox" id="gcp-readonly" ${(descGcp.read_only_mode && descGcp.scope === "organization") || descGcp.read_only_mode === true ? "checked" : ""} />
+              <span>Read-Only SIEM Mode (Uncheck on a test sandbox project to run Live GCP Variants)</span>
+            </label>
+          </div>
           <div class="row-flex" style="margin-top:4px">
             <button type="button" class="btn btn-primary" id="btn-gcp-connect">Connect &amp; Verify GCP</button>
             ${connGcp.connected ? `<button type="button" class="btn btn-secondary" id="btn-gcp-disconnect">Disconnect</button>` : ""}
@@ -1262,6 +1495,7 @@ async function renderConnections(root) {
             <table><tbody>
               <tr><th>Verified Principal</th><td class="mono">${esc(gid.principal)}</td></tr>
               <tr><th>Project ID</th><td class="mono">${esc(gid.project_id || "-")}</td></tr>
+              <tr><th>Guardrail Mode</th><td><span class="badge ${descGcp.read_only_mode ? "ok" : "warn"}">${descGcp.read_only_mode ? "Read-Only SIEM (Safe)" : "Sandbox Mode (Live Variants Ready)"}</span></td></tr>
               <tr><th>Organization ID</th><td class="mono">${esc(gid.organization_id || "-")}</td></tr>
               <tr><th>Effective Scope</th><td>${esc(gid.effective_scope)} (${esc(gid.verified_via)})</td></tr>
               <tr><th>Accessible Projects</th><td class="mono">${esc(gid.projects_accessible || 0)}</td></tr>
@@ -1303,17 +1537,17 @@ async function renderConnections(root) {
             </div>
             <div class="field">
               <label>Azure Location</label>
-              ${comboHtml("az-location", descAz.location || "eastus", AZURE_LOCATIONS, { mono: true })}
+              ${comboHtml("az-location", descAz.location || "eastus", AZURE_LOCATIONS)}
             </div>
           </div>
           <div class="grid grid-2">
             <div class="field">
               <label>Subscription ID (Optional for az_cli/org)</label>
-              ${comboHtml("az-sub-id", descAz.subscription_id || "", azSubs, { mono: true, placeholder: "00000000-0000-0000-0000-000000000000" })}
+              ${comboHtml("az-sub-id", descAz.subscription_id || "", azSubs)}
             </div>
             <div class="field">
               <label>Management Group ID (For Org SIEM)</label>
-              <input class="mono" id="az-mg-id" value="${esc(descAz.management_group_id || "")}" placeholder="Optional org-root-mg" />
+              <input id="az-mg-id" value="${esc(descAz.management_group_id || "")}" />
             </div>
           </div>
           ${STATE.azureConnMode === "az_cli"
@@ -1339,6 +1573,12 @@ async function renderConnections(root) {
               <div class="field"><label>Azure ARM Access Token (management.azure.com)</label><input class="mono" type="password" id="az-token" /></div>
               <div class="field"><label>Entra Microsoft Graph Token (Optional · AuditLog.Read.All)</label><input class="mono" type="password" id="az-graph-token" /></div>`
     }
+          <div class="field">
+            <label class="check-pill">
+              <input type="checkbox" id="az-readonly" ${(descAz.read_only_mode && descAz.scope === "organization") || descAz.read_only_mode === true ? "checked" : ""} />
+              <span>Read-Only SIEM Mode (Uncheck on a test sandbox subscription to run Live Azure Variants)</span>
+            </label>
+          </div>
           <div class="row-flex" style="margin-top:4px">
             <button type="button" class="btn btn-primary" id="btn-az-connect">Connect &amp; Verify Azure</button>
             ${connAz.connected ? `<button type="button" class="btn btn-secondary" id="btn-az-disconnect">Disconnect</button>` : ""}
@@ -1354,6 +1594,7 @@ async function renderConnections(root) {
             <table><tbody>
               <tr><th>Verified Principal</th><td class="mono">${esc(aid.principal)}</td></tr>
               <tr><th>Tenant ID</th><td class="mono">${esc(aid.tenant_id || "-")}</td></tr>
+              <tr><th>Guardrail Mode</th><td><span class="badge ${descAz.read_only_mode ? "ok" : "warn"}">${descAz.read_only_mode ? "Read-Only SIEM (Safe)" : "Sandbox Mode (Live Variants Ready)"}</span></td></tr>
               <tr><th>Subscription ID</th><td class="mono">${esc(aid.subscription_id || "-")}</td></tr>
               <tr><th>Effective Scope</th><td>${esc(aid.effective_scope)}</td></tr>
               <tr><th>Subscriptions / MGs</th><td class="mono">${esc(aid.subscriptions_accessible || 0)} subs · ${esc(aid.management_groups_accessible || 0)} MGs</td></tr>
@@ -1369,81 +1610,76 @@ async function renderConnections(root) {
       </div>`;
   }
 
+  const providers = [["aws", "Amazon Web Services", connAws], ["gcp", "Google Cloud (GCP)", connGcp], ["azure", "Microsoft Azure", connAz]];
+  const connected = providers.find(([key]) => key === activeCloud)[2].connected;
   root.innerHTML = `
-    <div class="card" style="margin-bottom:16px">
-      <div class="space-between">
-        <div class="subtabs" style="margin-bottom:0;border:none">
-          <button type="button" class="subtab ${activeCloud === "aws" ? "active" : ""}" data-conn-cloud="aws">Amazon AWS <span class="badge ${connAws.connected ? "ok" : ""}">${connAws.connected ? "On" : "Off"}</span></button>
-          <button type="button" class="subtab ${activeCloud === "gcp" ? "active" : ""}" data-conn-cloud="gcp">Google Cloud (GCP) <span class="badge ${connGcp.connected ? "ok" : ""}">${connGcp.connected ? "On" : "Off"}</span></button>
-          <button type="button" class="subtab ${activeCloud === "azure" ? "active" : ""}" data-conn-cloud="azure">Microsoft Azure / Entra <span class="badge ${connAz.connected ? "ok" : ""}">${connAz.connected ? "On" : "Off"}</span></button>
-        </div>
-        <span class="small-text">All credentials verified live and kept strictly in RAM (never written to SQLite).</span>
-      </div>
-    </div>
-
-    <div class="grid grid-2">
-      ${leftCard}
-      ${rightCard}
-    </div>
-
-    <details class="fold section-gap">
-      <summary>Database &amp; Multi-Cloud SIEM Archive (${db.linked_custom_db ? "Custom" : "Local"} · ${sizeKb} KB)</summary>
-      <div class="grid grid-2" style="gap:12px;margin-top:8px">
-        <div class="field">
-          <label>Database File Path</label>
-          ${comboHtml("stor-db-path", stor.db_path || "", [
+    <div class="connections-layout">
+      <nav class="provider-list" aria-label="Cloud providers">
+        <h2>Cloud providers</h2>
+        ${providers.map(([key, label, session]) => `<button type="button" class="subtab provider-choice ${activeCloud === key ? "active" : ""}" data-conn-cloud="${key}" aria-pressed="${activeCloud === key}"><span>${label}</span><small>${session.connected ? "Connected" : "Disconnected"}</small></button>`).join("")}
+      </nav>
+      <div class="connection-settings">
+        ${leftCard}
+        ${connected ? rightCard : ""}
+        <p class="connection-note">Session credentials are held in memory.</p>
+        <details class="connection-option">
+          <summary>Database and telemetry archives</summary>
+          <div class="option-body">
+            <p class="small-text">${db.linked_custom_db ? "Custom" : "Local"} database · ${sizeKb} KB</p>
+        <div class="grid grid-2" style="gap:12px">
+          <div class="field">
+            <label>Database File Path</label>
+            ${comboHtml("stor-db-path", stor.db_path || "", [
       { value: "", label: "(Default Local DB)", hint: "data/identity_shield.db" },
       { value: "data/org-prod-shield.db", hint: "Custom DB File" },
-    ], { mono: true, placeholder: db.path || "data/identity_shield.db" })}
-        </div>
-        <div class="field">
-          <label>Proxy Retention Cap</label>
-          ${comboHtml("stor-max-px", stor.max_proxy_events ?? 50000, [
+    ])}
+          </div>
+          <div class="field">
+            <label>Proxy Retention Cap</label>
+            ${comboHtml("stor-max-px", stor.max_proxy_events ?? 50000, [
       { value: "5000", hint: "5k" },
       { value: "50000", hint: "50k" },
       { value: "250000", hint: "250k" },
       { value: "0", hint: "Unlimited" },
-    ], { mono: true, type: "number" })}
-        </div>
-        <div class="field">
-          <label>AWS S3 Archive Bucket (Optional)</label>
-          <input class="mono" id="stor-s3-bucket" value="${esc(stor.archive_s3_bucket || "")}" placeholder="my-org-aws-siem" />
-        </div>
-        <div class="field">
-          <label>GCP GCS Archive Bucket (Optional)</label>
-          <input class="mono" id="stor-gcs-bucket" value="${esc(stor.archive_gcs_bucket || "")}" placeholder="my-org-gcp-siem" />
-        </div>
-        <div class="field">
-          <label>Azure Storage Account / Container (Optional)</label>
-          <div class="grid grid-2">
-            <input class="mono" id="stor-az-account" value="${esc(stor.archive_azure_account || "")}" placeholder="storageaccount" />
-            <input class="mono" id="stor-az-container" value="${esc(stor.archive_azure_container || "")}" placeholder="siem-archive" />
+    ], { type: "number" })}
+          </div>
+          <div class="field">
+            <label>AWS S3 Archive Bucket (Optional)</label>
+            <input id="stor-s3-bucket" value="${esc(stor.archive_s3_bucket || "")}" />
+          </div>
+          <div class="field">
+            <label>GCP GCS Archive Bucket (Optional)</label>
+            <input id="stor-gcs-bucket" value="${esc(stor.archive_gcs_bucket || "")}" />
+          </div>
+          <div class="field">
+            <label>Azure Storage Account / Container</label>
+            <div class="grid grid-2">
+              <input id="stor-az-account" value="${esc(stor.archive_azure_account || "")}" />
+              <input id="stor-az-container" value="${esc(stor.archive_azure_container || "")}" />
+            </div>
+          </div>
+          <div class="field">
+            <label>Object Prefix</label>
+            <input id="stor-s3-prefix" value="${esc(stor.archive_s3_prefix || "")}" />
           </div>
         </div>
-        <div class="field">
-          <label>Object Prefix</label>
-          <input class="mono" id="stor-s3-prefix" value="${esc(stor.archive_s3_prefix || "identity-shield-telemetry/")}" />
+        <div class="space-between" style="margin-top:14px">
+          <span class="small-text mono">${esc(db.path || "")}</span>
+          <div class="row-flex">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-stor-export">Export JSONL</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-stor-archive">Archive S3</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-stor-archive-gcs">Archive GCS</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-stor-archive-az">Archive Azure</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-stor-save">Link &amp; Save</button>
+          </div>
         </div>
-      </div>
-
-      <div class="space-between" style="margin-top:12px">
-        <span class="small-text mono">${esc(db.path || "")}</span>
-        <div class="row-flex">
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-stor-export">Export JSONL</button>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-stor-archive">Archive S3</button>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-stor-archive-gcs">Archive GCS</button>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-stor-archive-az">Archive Azure Blob</button>
-          <button type="button" class="btn btn-primary btn-sm" id="btn-stor-save">Link &amp; Save</button>
-        </div>
-      </div>
-    </details>
-
-    <details class="fold section-gap">
-      <summary>Cloud Onboarding &amp; Least-Privilege Templates (AWS / GCP / Azure)</summary>
-      <div class="row-flex" style="margin-bottom:12px">
-        <div class="field" style="width:280px">
-          <label>Deployment Template</label>
-          <select id="tpl-select">
+          </div>
+        </details>
+        <details class="connection-option">
+          <summary>Cloud onboarding templates</summary>
+          <div class="option-body">
+            <label for="tpl-select">Deployment template</label>
+          <select id="tpl-select" style="width:270px">
             <option value="single-account" ${STATE.templateTab === "single-account" ? "selected" : ""}>AWS — Single Account (Terraform)</option>
             <option value="organization" ${STATE.templateTab === "organization" ? "selected" : ""}>AWS — Organization (Terraform)</option>
             <option value="gcp-single" ${STATE.templateTab === "gcp-single" ? "selected" : ""}>GCP — Single Project (gcloud / SIEM SA)</option>
@@ -1451,10 +1687,11 @@ async function renderConnections(root) {
             <option value="azure-single" ${STATE.templateTab === "azure-single" ? "selected" : ""}>Azure — Single Subscription (az / Reader)</option>
             <option value="azure-organization" ${STATE.templateTab === "azure-organization" ? "selected" : ""}>Azure — Whole Entra Tenant / Mgmt Group</option>
           </select>
-        </div>
+            <div id="template-files">${templateFiles()}</div>
+          </div>
+        </details>
       </div>
-      ${fileHtml}
-    </details>
+    </div>
   `;
 
   root.querySelectorAll("[data-conn-cloud]").forEach((btn) => {
@@ -1469,10 +1706,9 @@ async function renderConnections(root) {
 
   document.getElementById("tpl-select").onchange = (e) => {
     STATE.templateTab = e.target.value;
-    renderConnections(root).then(() => {
-      bindCombos(root);
-      bindNavigationClicks(root);
-    });
+    const files = document.getElementById("template-files");
+    files.innerHTML = templateFiles();
+    bindNavigationClicks(files);
   };
   root.querySelectorAll("[data-copy]").forEach((b) => {
     b.onclick = () => {
@@ -1551,6 +1787,7 @@ async function renderConnections(root) {
           region: document.getElementById("gcp-region").value.trim() || "us-central1",
           project_id: document.getElementById("gcp-project-id").value.trim(),
           organization_id: document.getElementById("gcp-org-id").value.trim(),
+          read_only_mode: document.getElementById("gcp-readonly").checked,
         };
         if (STATE.gcpConnMode === "gcloud_adc") {
           payload.gcloud_config = document.getElementById("gcp-gcloud-cfg").value.trim();
@@ -1601,6 +1838,7 @@ async function renderConnections(root) {
           location: document.getElementById("az-location").value.trim() || "eastus",
           subscription_id: document.getElementById("az-sub-id").value.trim(),
           management_group_id: document.getElementById("az-mg-id").value.trim(),
+          read_only_mode: document.getElementById("az-readonly").checked,
         };
         if (STATE.azureConnMode === "service_principal") {
           payload.tenant_id = document.getElementById("az-tenant-id").value.trim();
@@ -1854,70 +2092,73 @@ async function renderLab(root) {
     hint: sp.display_name || "Entra App",
   }));
 
+  const _blankDefault = (val, defaultVal) => {
+    const v = String(val || "").trim();
+    if (!v || v === defaultVal) return "";
+    return v;
+  };
   const awsPanelHtml = `
-    <div class="grid grid-2">
+    <div class="lab-stack">
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">Target AWS Resources</h3>
+          <div>
+            <h3 class="card-title">Target AWS Resources</h3>
+            <div class="card-sub">Leave fields blank until selected from dropdowns or populated via Discover AWS.</div>
+          </div>
           <div class="row-flex">
             <button type="button" class="btn btn-secondary btn-sm" id="btn-run-probe">Discover AWS</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-run-doctor">Doctor (AWS)</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-aws-fields">Clear Fields</button>
           </div>
         </div>
 
         <div class="form-grid">
-          <div class="grid grid-2">
+          <div class="grid grid-3">
             <div class="field">
               <label>Target S3 Bucket</label>
-              ${comboHtml("res-bucket", res.data_bucket, bucketOpts, { mono: true })}
+              ${comboHtml("res-bucket", _blankDefault(res.data_bucket, "is-lab-crown-jewels"), bucketOpts)}
             </div>
             <div class="field">
               <label>S3 Object Key</label>
-              ${comboHtml("res-key", res.data_key, keyOpts, { mono: true })}
+              ${comboHtml("res-key", _blankDefault(res.data_key, "finance/q4.csv"), keyOpts)}
             </div>
-          </div>
-
-          <div class="grid grid-2">
             <div class="field">
               <label>CloudTrail Trail</label>
-              ${comboHtml("res-trail", res.trail_name, trailOpts, { mono: true })}
+              ${comboHtml("res-trail", _blankDefault(res.trail_name, "identity-shield-trail"), trailOpts)}
             </div>
+          </div>
+
+          <div class="grid grid-4">
             <div class="field">
               <label>EC2 Instance ID</label>
-              ${comboHtml("res-instance", res.instance_id, instanceOpts, { mono: true, placeholder: "i-0abc..." })}
+              ${comboHtml("res-instance", res.instance_id || "", instanceOpts)}
             </div>
-          </div>
-
-          <div class="field">
-            <label>SQS Queue URL</label>
-            ${comboHtml("res-queue", res.queue_url, queueOpts, { mono: true, placeholder: "https://sqs.<region>.amazonaws.com/..." })}
-          </div>
-
-          <div class="grid grid-2">
+            <div class="field">
+              <label>SQS Queue URL</label>
+              ${comboHtml("res-queue", res.queue_url || "", queueOpts)}
+            </div>
             <div class="field">
               <label>Test IAM User</label>
-              ${comboHtml("res-user", res.test_user_name, userOpts, { mono: true })}
+              ${comboHtml("res-user", _blankDefault(res.test_user_name, "is-test-user"), userOpts)}
             </div>
             <div class="field">
               <label>Test Admin Role</label>
-              ${comboHtml("res-role", res.admin_role_name, roleOpts, { mono: true })}
+              ${comboHtml("res-role", _blankDefault(res.admin_role_name, "is-admin-role"), roleOpts)}
             </div>
           </div>
 
-          <div>
+          <div class="row-flex">
             <button type="button" class="btn btn-primary" id="btn-save-resources">Save AWS Targets</button>
           </div>
         </div>
       </div>
 
-      <div class="card">
-        <div class="card-header">
-          <h3 class="card-title">AWS Sandbox Lab (Optional · Terraform)</h3>
-          <span class="badge">Budget: $${th.budget_usd ?? 50}</span>
-        </div>
-
-        <div class="small-text muted-text" style="margin-bottom:8px">
-          Optional: Only needed to auto-create &amp; destroy a disposable AWS test sandbox. Normal AWS / GCP / Azure SIEM users connect directly and skip this.
+      <details class="lab-sandbox">
+        <summary><span>Terraform sandbox</span><small>Optional AWS provisioning</small></summary>
+        <div class="sandbox-body">
+        <div class="space-between">
+          <p class="section-note">Provision a disposable AWS environment for lab testing.</p>
+          <span class="section-note">Budget $${th.budget_usd ?? 50}</span>
         </div>
 
         ${(connAws.connected && (connAws.descriptor || {}).read_only_mode)
@@ -1925,73 +2166,78 @@ async function renderLab(root) {
       : ""
     }
 
-        <div class="small-text" style="margin-bottom:12px">
-          Data events: <strong>${th.enable_data_events ? "On" : "Off"}</strong> ·
-          EC2 target: <strong>${th.enable_instance ? "On" : "Off"}</strong> ·
-          <a href="#" data-goto="rules" style="color:var(--text);font-weight:600">Edit Thresholds</a>
-        </div>
-
-        <div class="row-flex" style="margin-bottom:12px">
-          <button type="button" class="btn btn-secondary" id="btn-tf-plan">Plan</button>
-          <button type="button" class="btn btn-primary" id="btn-tf-up" ${(connAws.connected && (connAws.descriptor || {}).read_only_mode) ? "disabled title='Blocked in Read-Only SIEM Mode'" : ""}>Deploy Lab</button>
-          <button type="button" class="btn btn-secondary" id="btn-tf-check">Check Residue</button>
-          <button type="button" class="btn btn-danger" id="btn-tf-down" ${(connAws.connected && (connAws.descriptor || {}).read_only_mode) ? "disabled title='Blocked in Read-Only SIEM Mode'" : ""}>Destroy Lab</button>
+        <div class="space-between" style="margin-bottom:12px">
+          <div class="small-text">
+            Data events: <strong>${th.enable_data_events ? "On" : "Off"}</strong> ·
+            EC2 target: <strong>${th.enable_instance ? "On" : "Off"}</strong> ·
+            <a href="#" data-goto="rules" style="color:var(--text);font-weight:600">Edit Thresholds</a>
+          </div>
+          <div class="row-flex">
+            <button type="button" class="btn btn-secondary" id="btn-tf-plan">Plan</button>
+            <button type="button" class="btn btn-primary" id="btn-tf-up" ${(connAws.connected && (connAws.descriptor || {}).read_only_mode) ? "disabled title='Blocked in Read-Only SIEM Mode'" : ""}>Deploy Lab</button>
+            <button type="button" class="btn btn-secondary" id="btn-tf-check">Check Residue</button>
+            <button type="button" class="btn btn-danger" id="btn-tf-down" ${(connAws.connected && (connAws.descriptor || {}).read_only_mode) ? "disabled title='Blocked in Read-Only SIEM Mode'" : ""}>Destroy Lab</button>
+          </div>
         </div>
 
         <div id="tf-output-area">
-          ${STATE.activeJobId ? `<div class="terminal" id="lab-job-term">${STATE.jobLines.map(esc).join("\n")}</div>` : ""}
+          ${STATE.activeJobId ? `<div class="terminal" id="lab-job-term">${STATE.jobLines.map(esc).join("\n")}</div>` : ``}
         </div>
       </div>
+      </details>
     </div>
   `;
 
   const gcpPanelHtml = `
-    <div class="grid grid-2">
+    <div class="lab-stack">
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">Target GCP Resources</h3>
+          <div>
+            <h3 class="card-title">Target GCP Resources</h3>
+            <div class="card-sub">Select existing buckets, secrets, service accounts, or log sinks from dropdowns or Discover GCP.</div>
+          </div>
           <div class="row-flex">
             <button type="button" class="btn btn-secondary btn-sm" id="btn-run-probe">Discover GCP</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-run-doctor">Doctor (GCP)</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-gcp-fields">Clear Fields</button>
           </div>
         </div>
         <div class="form-grid">
-          <div class="grid grid-2">
+          <div class="grid grid-4">
             <div class="field">
               <label>GCP Project ID</label>
-              ${comboHtml("res-gcp-project", res.gcp_project_id, gcpProjOpts, { mono: true, placeholder: "my-gcp-project-id" })}
+              ${comboHtml("res-gcp-project", res.gcp_project_id || "", gcpProjOpts)}
             </div>
             <div class="field">
               <label>GCP Region</label>
-              ${comboHtml("res-gcp-region", res.gcp_region || "us-central1", GCP_REGIONS, { mono: true })}
+              ${comboHtml("res-gcp-region", res.gcp_region || "us-central1", GCP_REGIONS)}
             </div>
-          </div>
-          <div class="grid grid-2">
             <div class="field">
               <label>Target GCS Bucket</label>
-              ${comboHtml("res-gcp-bucket", res.gcp_bucket, gcpBucketOpts, { mono: true, placeholder: "is-gcp-crown-jewels" })}
+              ${comboHtml("res-gcp-bucket", res.gcp_bucket || "", gcpBucketOpts)}
             </div>
             <div class="field">
               <label>GCS Object Key</label>
-              ${comboHtml("res-gcp-key", res.gcp_object_key || "finance/q4.csv", keyOpts, { mono: true })}
+              ${comboHtml("res-gcp-key", _blankDefault(res.gcp_object_key, "finance/q4.csv"), ["id-shield-canary.txt", ...keyOpts])}
             </div>
           </div>
-          <div class="grid grid-2">
+          <div class="grid grid-3">
             <div class="field">
               <label>Secret Manager Target</label>
-              ${comboHtml("res-gcp-secret", res.gcp_secret_name, gcpSecretOpts, { mono: true, placeholder: "prod-api-key" })}
+              ${comboHtml("res-gcp-secret", res.gcp_secret_name || "", gcpSecretOpts)}
             </div>
             <div class="field">
               <label>Target Service Account</label>
-              ${comboHtml("res-gcp-sa", res.gcp_service_account, gcpSaOpts, { mono: true, placeholder: "test-sa@project.iam.gserviceaccount.com" })}
+              ${comboHtml("res-gcp-sa", res.gcp_service_account || "", gcpSaOpts)}
+            </div>
+            <div class="field">
+              <label>Cloud Audit Log Sink</label>
+              ${comboHtml("res-gcp-sink", _blankDefault(res.gcp_log_sink, "identity-shield-audit-sink"), gcpSinkOpts)}
             </div>
           </div>
-          <div class="field">
-            <label>Cloud Audit Log Sink</label>
-            ${comboHtml("res-gcp-sink", res.gcp_log_sink || "identity-shield-audit-sink", gcpSinkOpts, { mono: true })}
-          </div>
-          <div>
+          <div class="row-flex">
             <button type="button" class="btn btn-primary" id="btn-save-gcp-resources">Save GCP Targets</button>
+            <button type="button" class="btn btn-secondary" id="btn-gcp-seed">Seed Canary Object</button>
           </div>
         </div>
       </div>
@@ -2004,8 +2250,8 @@ async function renderLab(root) {
         <div class="form-grid">
           <div class="notice ${connGcp.connected ? "ok" : "warn"}">
             ${connGcp.connected
-      ? `Connected as <strong>${esc((connGcp.identity || {}).principal || "GCP session")}</strong> (${esc((connGcp.descriptor || {}).scope || "single_project")}). Click <strong>Discover GCP</strong> to list buckets, service accounts, secrets &amp; log sinks.`
-      : `Connect GCP in <a href="#" data-goto="connections" style="color:inherit;font-weight:600">Connections -&gt; Google Cloud (GCP)</a> using gcloud ADC, Service Account Impersonation, SA JSON, Workload Identity, or Access Token.`
+      ? `Connected as <strong>${esc((connGcp.identity || {}).principal || "GCP session")}</strong> (${esc((connGcp.descriptor || {}).scope || "single_project")} · ${(connGcp.descriptor || {}).read_only_mode ? "Read-Only SIEM" : "Sandbox Live Ready"}). Discover assets, seed a harmless canary file, and run a Live Smoke Test or Live GCP Variant Campaign.`
+      : `Connect GCP in <a href="#" data-goto="connections" data-conn-cloud="gcp" style="color:inherit;font-weight:600">Connections -&gt; Google Cloud (GCP)</a> using gcloud ADC, Service Account Impersonation, SA JSON, Workload Identity, or Access Token.`
     }
           </div>
           <div class="field">
@@ -2014,63 +2260,65 @@ async function renderLab(root) {
 gcloud logging sinks list --project=${esc(res.gcp_project_id || "<PROJECT_ID>")}</pre>
           </div>
           <div class="row-flex">
-            <button type="button" class="btn btn-primary btn-sm" id="btn-pull-gcp-lab">Pull GCP Audit Logs</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-goto="connections">Manage GCP Connection</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-gcp-smoke">Run GCP Live Smoke Test</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-pull-gcp-lab">Pull GCP Audit Logs</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-goto="connections" data-conn-cloud="gcp">Manage GCP Connection</button>
           </div>
+          <div id="gcp-smoke-out" class="hidden"></div>
         </div>
       </div>
     </div>
   `;
 
   const azurePanelHtml = `
-    <div class="grid grid-2">
+    <div class="lab-stack">
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">Target Azure &amp; Entra Resources</h3>
+          <div>
+            <h3 class="card-title">Target Azure &amp; Entra Resources</h3>
+            <div class="card-sub">Select existing subscriptions, Key Vaults, storage accounts, VMs, or apps from dropdowns or Discover Azure.</div>
+          </div>
           <div class="row-flex">
             <button type="button" class="btn btn-secondary btn-sm" id="btn-run-probe">Discover Azure</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-run-doctor">Doctor (Azure)</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-az-fields">Clear Fields</button>
           </div>
         </div>
         <div class="form-grid">
-          <div class="grid grid-2">
+          <div class="grid grid-4">
             <div class="field">
               <label>Azure Subscription ID</label>
-              ${comboHtml("res-az-sub", res.azure_subscription_id, azSubOpts, { mono: true, placeholder: "00000000-0000-0000-0000-000000000000" })}
+              ${comboHtml("res-az-sub", res.azure_subscription_id || "", azSubOpts)}
             </div>
             <div class="field">
               <label>Azure Location</label>
-              ${comboHtml("res-az-loc", res.azure_location || "eastus", AZURE_LOCATIONS, { mono: true })}
+              ${comboHtml("res-az-loc", res.azure_location || "eastus", AZURE_LOCATIONS)}
             </div>
-          </div>
-          <div class="grid grid-2">
             <div class="field">
               <label>Resource Group</label>
-              ${comboHtml("res-az-rg", res.azure_resource_group || "rg-identity-shield-lab", azRgOpts, { mono: true })}
+              ${comboHtml("res-az-rg", _blankDefault(res.azure_resource_group, "rg-identity-shield-lab"), azRgOpts)}
             </div>
             <div class="field">
               <label>Key Vault Name</label>
-              ${comboHtml("res-az-vault", res.azure_key_vault, azVaultOpts, { mono: true, placeholder: "kv-identity-lab" })}
+              ${comboHtml("res-az-vault", res.azure_key_vault || "", azVaultOpts)}
             </div>
           </div>
-          <div class="grid grid-2">
+          <div class="grid grid-4">
             <div class="field">
               <label>Key Vault Secret Name</label>
-              ${comboHtml("res-az-secret", res.azure_secret_name || "lab-secret", ["lab-secret", "api-token", "db-password"], { mono: true })}
+              ${comboHtml("res-az-secret", _blankDefault(res.azure_secret_name, "lab-secret"), ["lab-secret", "api-token", "db-password"])}
             </div>
             <div class="field">
               <label>Storage Account</label>
-              ${comboHtml("res-az-storage", res.azure_storage_account, azStorageOpts, { mono: true, placeholder: "isstorageacct" })}
+              ${comboHtml("res-az-storage", res.azure_storage_account || "", azStorageOpts)}
             </div>
-          </div>
-          <div class="grid grid-2">
             <div class="field">
               <label>Target Compute VM</label>
-              ${comboHtml("res-az-vm", res.azure_vm_name, azVmOpts, { mono: true, placeholder: "vm-lab-target" })}
+              ${comboHtml("res-az-vm", res.azure_vm_name || "", azVmOpts)}
             </div>
             <div class="field">
               <label>Entra Service Principal (App ID)</label>
-              ${comboHtml("res-az-spn", res.azure_spn_id, azSpnOpts, { mono: true, placeholder: "app-client-uuid" })}
+              ${comboHtml("res-az-spn", res.azure_spn_id || "", azSpnOpts)}
             </div>
           </div>
           <div>
@@ -2106,22 +2354,22 @@ az monitor activity-log list --max-events 25</pre>
   `;
 
   root.innerHTML = `
-    <div class="card" style="margin-bottom:16px">
+    <div class="lab-toolbar">
       <div class="space-between" style="flex-wrap:wrap;gap:10px">
         <div class="subtabs" style="margin-bottom:0;border:none">
           <button type="button" class="subtab ${labCloud === "aws" ? "active" : ""}" data-lcloud="aws">
-            Amazon AWS <span class="badge ${connAws.connected ? "ok" : "warn"}" style="margin-left:6px">${connAws.connected ? "Online" : "Offline"}</span>
+            AWS <span class="badge ${connAws.connected ? "ok" : "warn"}" style="margin-left:6px">${connAws.connected ? "Online" : "Offline"}</span>
           </button>
           <button type="button" class="subtab ${labCloud === "gcp" ? "active" : ""}" data-lcloud="gcp">
-            Google Cloud (GCP) <span class="badge ${connGcp.connected ? "ok" : "warn"}" style="margin-left:6px">${connGcp.connected ? "Online" : "Offline"}</span>
+            GCP <span class="badge ${connGcp.connected ? "ok" : "warn"}" style="margin-left:6px">${connGcp.connected ? "Online" : "Offline"}</span>
           </button>
           <button type="button" class="subtab ${labCloud === "azure" ? "active" : ""}" data-lcloud="azure">
-            Microsoft Azure <span class="badge ${connAz.connected ? "ok" : "warn"}" style="margin-left:6px">${connAz.connected ? "Online" : "Offline"}</span>
+            Azure <span class="badge ${connAz.connected ? "ok" : "warn"}" style="margin-left:6px">${connAz.connected ? "Online" : "Offline"}</span>
           </button>
         </div>
         <div class="row-flex">
-          <button type="button" class="btn btn-primary btn-sm" id="btn-run-mc-census">Multi-Cloud Census</button>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-run-doctor-all">Doctor (All 3 Clouds)</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-run-mc-census">Asset census</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-run-doctor-all">Check all clouds</button>
         </div>
       </div>
     </div>
@@ -2288,6 +2536,34 @@ az monitor activity-log list --max-events 25</pre>
     };
   });
 
+  const clrAwsBtn = document.getElementById("btn-clear-aws-fields");
+  if (clrAwsBtn) {
+    clrAwsBtn.onclick = () => {
+      ["res-bucket", "res-key", "res-trail", "res-instance", "res-queue", "res-user", "res-role"].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.value = "";
+      });
+    };
+  }
+  const clrGcpBtn = document.getElementById("btn-clear-gcp-fields");
+  if (clrGcpBtn) {
+    clrGcpBtn.onclick = () => {
+      ["res-gcp-project", "res-gcp-bucket", "res-gcp-key", "res-gcp-secret", "res-gcp-sa", "res-gcp-sink"].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.value = "";
+      });
+    };
+  }
+  const clrAzBtn = document.getElementById("btn-clear-az-fields");
+  if (clrAzBtn) {
+    clrAzBtn.onclick = () => {
+      ["res-az-sub", "res-az-rg", "res-az-vault", "res-az-secret", "res-az-storage", "res-az-vm", "res-az-spn"].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.value = "";
+      });
+    };
+  }
+
   const saveAwsBtn = document.getElementById("btn-save-resources");
   if (saveAwsBtn) {
     saveAwsBtn.onclick = async () => {
@@ -2377,6 +2653,56 @@ az monitor activity-log list --max-events 25</pre>
         await refreshGlobalState();
         toast(`Pulled ${out.total_ingested} GCP Audit Log events`);
       } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        e.target.disabled = false;
+      }
+    };
+  }
+
+  const gcpSeedBtn = document.getElementById("btn-gcp-seed");
+  if (gcpSeedBtn) {
+    gcpSeedBtn.onclick = async (e) => {
+      e.target.disabled = true;
+      try {
+        const bucket = document.getElementById("res-gcp-bucket").value.trim();
+        const objName = document.getElementById("res-gcp-key").value.trim() || "id-shield-canary.txt";
+        const resSeed = await api("/api/lab/seed", {
+          method: "POST",
+          body: JSON.stringify({ cloud_provider: "gcp", bucket, object_name: objName }),
+        });
+        await refreshGlobalState();
+        toast(`Seeded benign canary ${resSeed.uri}`);
+        await renderCurrentView();
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        e.target.disabled = false;
+      }
+    };
+  }
+
+  const gcpSmokeBtn = document.getElementById("btn-gcp-smoke");
+  if (gcpSmokeBtn) {
+    gcpSmokeBtn.onclick = async (e) => {
+      e.target.disabled = true;
+      const box = document.getElementById("gcp-smoke-out");
+      if (box) {
+        box.classList.remove("hidden");
+        box.innerHTML = `<div class="notice info">Running safe live GCP read probes, waiting for Cloud Audit Logs, and evaluating rules...</div>`;
+      }
+      try {
+        const resSmoke = await api("/api/lab/smoke-test", {
+          method: "POST",
+          body: JSON.stringify({ cloud_provider: "gcp" }),
+        });
+        await refreshGlobalState();
+        if (box) {
+          box.innerHTML = `<pre class="terminal">${esc(JSON.stringify(resSmoke, null, 2))}</pre>`;
+        }
+        toast(`Smoke test done: pulled ${resSmoke.logs_pulled} GCP audit event(s)`);
+      } catch (err) {
+        if (box) box.innerHTML = `<div class="notice err">${esc(err.message)}</div>`;
         toast(err.message, "err");
       } finally {
         e.target.disabled = false;
@@ -2522,6 +2848,9 @@ async function renderAttacks(root) {
         <td class="mono">${a.variant_count}</td>
         <td>
           <div class="row-flex">
+            <button type="button" class="btn btn-primary btn-sm" data-run-attack-live="${esc(a.technique_id)}" data-run-cloud="${esc(cp.toLowerCase())}" ${a.live_capability.available ? "" : "disabled"} title="${esc(a.live_capability.reason || "")}">Run Live</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-run-attack-synth="${esc(a.technique_id)}" data-run-cloud="${esc(cp.toLowerCase())}">Run Synth</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-goto-variants="${esc(a.technique_id)}" data-var-cloud="${esc(cp.toLowerCase())}">Variants</button>
             <button type="button" class="btn btn-secondary btn-sm" data-inspect-attack="${esc(a.technique_id)}">Inspect</button>
             <button type="button" class="btn btn-secondary btn-sm" data-toggle-attack="${esc(a.technique_id)}" data-next="${!a.enabled}">${a.enabled ? "Disable" : "Enable"}</button>
             ${a.custom ? `<button type="button" class="btn btn-danger btn-sm" data-del-attack="${esc(a.technique_id)}">Delete</button>` : ""}
@@ -2648,7 +2977,7 @@ async function renderAttacks(root) {
         <div class="row-flex">
           <h3 class="card-title">Attack Catalogue</h3>
           <span class="badge">${attacks.filter((a) => a.enabled).length} / ${attacks.length} enabled</span>
-          <div style="width:120px">
+          <div style="width:125px">
             <select id="atk-filter-cloud">
               <option value="all" ${(STATE.attackCloud || "all") === "all" ? "selected" : ""}>All Clouds</option>
               <option value="aws" ${STATE.attackCloud === "aws" ? "selected" : ""}>AWS</option>
@@ -2657,12 +2986,16 @@ async function renderAttacks(root) {
             </select>
           </div>
         </div>
-        <button type="button" class="btn btn-primary btn-sm" id="btn-toggle-add-attack">
-          ${STATE.showAddAttack ? "Hide Form" : "+ Add Attack"}
-        </button>
+        <div class="row-flex">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-atk-all-synth">Run All Active (Synth)</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-atk-all-live">Run All Active LIVE</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-toggle-add-attack">
+            ${STATE.showAddAttack ? "Hide Form" : "+ Add Attack"}
+          </button>
+        </div>
       </div>
-      <div class="table-wrap">
-        <table>
+      <div class="table-wrap table-wrap-full">
+        <table class="catalogue-table">
           <thead><tr><th>Cloud &amp; ID</th><th>Name</th><th>Tactic</th><th>Audit Events</th><th>Status</th><th>Live</th><th>Variants</th><th>Actions</th></tr></thead>
           <tbody>${rows}</tbody>
         </table>
@@ -2678,6 +3011,46 @@ async function renderAttacks(root) {
     STATE.showAddAttack = !STATE.showAddAttack;
     renderCurrentView();
   };
+  const runAllActiveAttacks = async (synthetic) => {
+    const enabledList = attacks.filter((a) => a.enabled);
+    if (!enabledList.length) {
+      toast("No enabled attacks match filter", "err");
+      return;
+    }
+    const targetCp = (STATE.attackCloud && STATE.attackCloud !== "all")
+      ? STATE.attackCloud
+      : ((enabledList[0].cloud_provider || "aws").toLowerCase());
+    const matchingTechs = synthetic
+      ? enabledList.map((a) => a.technique_id)
+      : enabledList.filter((a) => (a.cloud_provider || "aws").toLowerCase() === targetCp).map((a) => a.technique_id);
+    if (!matchingTechs.length) {
+      toast(`Select a cloud filter (AWS / GCP / Azure) or connect that cloud first`, "err");
+      return;
+    }
+    try {
+      const rs = (targetCp === "aws" && synthetic && (STATE.attackCloud === "all")) ? "multicloud-v1" : (targetCp === "aws" ? "baseline-v1" : "multicloud-v1");
+      const job = await api("/api/campaigns/run", {
+        method: "POST",
+        body: JSON.stringify({
+          synthetic,
+          cloud_provider: synthetic && STATE.attackCloud === "all" ? "all" : targetCp,
+          techniques: matchingTechs,
+          sets: ["baseline", "ofat", "pairwise"],
+          ruleset: rs,
+          repetitions: 1,
+        }),
+      });
+      STATE.campCloud = synthetic && STATE.attackCloud === "all" ? "all" : targetCp;
+      STATE.campMode = synthetic ? "synthetic" : `live_${targetCp}`;
+      await navigate("campaigns");
+      attachJobStream(job.job_id);
+      toast(`Launched all ${matchingTechs.length} active attacks (${synthetic ? "Synthetic" : `Live ${targetCp.toUpperCase()}`})`);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  };
+  document.getElementById("btn-atk-all-synth").onclick = () => runAllActiveAttacks(true);
+  document.getElementById("btn-atk-all-live").onclick = () => runAllActiveAttacks(false);
 
   if (STATE.showAddAttack) {
     document.getElementById("btn-close-add-attack").onclick = () => {
@@ -2757,16 +3130,62 @@ async function renderAttacks(root) {
     };
   }
 
+  const launchQuickAttack = async (techniqueId, cloud, synthetic) => {
+    try {
+      const cp = String(cloud || "aws").toLowerCase();
+      const rs = cp === "aws" ? "baseline-v1" : "multicloud-v1";
+      const job = await api("/api/campaigns/run", {
+        method: "POST",
+        body: JSON.stringify({
+          synthetic,
+          cloud_provider: cp,
+          techniques: [techniqueId],
+          sets: ["baseline", "ofat"],
+          ruleset: rs,
+          repetitions: 1,
+        }),
+      });
+      STATE.campCloud = cp;
+      STATE.campMode = synthetic ? "synthetic" : `live_${cp}`;
+      closeDrawer();
+      await navigate("campaigns");
+      attachJobStream(job.job_id);
+      toast(`${synthetic ? "Synthetic" : "Live"} campaign started for ${techniqueId}`);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  };
+
+  root.querySelectorAll("[data-run-attack-live]").forEach((b) => {
+    b.onclick = () => launchQuickAttack(b.dataset.runAttackLive, b.dataset.runCloud, false);
+  });
+  root.querySelectorAll("[data-run-attack-synth]").forEach((b) => {
+    b.onclick = () => launchQuickAttack(b.dataset.runAttackSynth, b.dataset.runCloud, true);
+  });
+  root.querySelectorAll("[data-goto-variants]").forEach((b) => {
+    b.onclick = () => {
+      STATE.varFilterCloud = b.dataset.varCloud || "all";
+      STATE.varFilterTech = b.dataset.gotoVariants;
+      navigate("variants");
+    };
+  });
+
   root.querySelectorAll("[data-inspect-attack]").forEach((b) => {
     b.onclick = () => {
       const atk = attacks.find((x) => x.technique_id === b.dataset.inspectAttack);
       if (!atk) return;
+      const cp = (atk.cloud_provider || "aws").toLowerCase();
       openDrawer(
         "ATTACK",
         `${atk.technique_id} — ${atk.name}`,
         `
         <div class="form-grid">
-          <div><span class="badge">${esc((atk.cloud_provider || "aws").toUpperCase())}</span> <span class="badge ${atk.enabled ? "ok" : "warn"}">${atk.enabled ? "Enabled" : "Disabled"}</span> <span class="badge ${atk.live_capability.available ? "ok" : "warn"}">${esc(atk.live_capability.reason)}</span></div>
+          <div><span class="badge">${esc(cp.toUpperCase())}</span> <span class="badge ${atk.enabled ? "ok" : "warn"}">${atk.enabled ? "Enabled" : "Disabled"}</span> <span class="badge ${atk.live_capability.available ? "ok" : "warn"}">${esc(atk.live_capability.reason)}</span></div>
+          <div class="row-flex">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-atk-drawer-live" ${atk.live_capability.available ? "" : "disabled"}>Run Live (${esc(cp.toUpperCase())})</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-atk-drawer-synth">Run Synthetic</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-atk-drawer-vars">View ${atk.variant_count} Variants →</button>
+          </div>
           <div class="field"><label>Executor</label><div class="mono">${esc(atk.executor)} (${esc(atk.executor_ref || "-")})</div></div>
           <div class="field"><label>Audit Events</label><div class="mono">${esc(atk.event_names.join(", "))}</div></div>
           <div class="field"><label>Required Actions / Permissions</label><pre class="terminal">${esc(atk.required_actions.join("\n"))}</pre></div>
@@ -2778,6 +3197,19 @@ async function renderAttacks(root) {
         </div>
       `
       );
+      const bl = document.getElementById("btn-atk-drawer-live");
+      if (bl) bl.onclick = () => launchQuickAttack(atk.technique_id, cp, false);
+      const bs = document.getElementById("btn-atk-drawer-synth");
+      if (bs) bs.onclick = () => launchQuickAttack(atk.technique_id, cp, true);
+      const bv = document.getElementById("btn-atk-drawer-vars");
+      if (bv) {
+        bv.onclick = () => {
+          closeDrawer();
+          STATE.varFilterCloud = cp;
+          STATE.varFilterTech = atk.technique_id;
+          navigate("variants");
+        };
+      }
     };
   });
 
@@ -2859,6 +3291,12 @@ async function renderVariants(root) {
         <td><span class="badge ${row.variant_set === "baseline" ? "info" : row.variant_set === "benign" ? "ok" : ""}">${esc(row.variant_set)}</span></td>
         <td class="mono small-text">${esc(Object.entries(row.factor_levels).map(([k, val]) => `${k}=${val}`).join(" · "))}</td>
         <td class="mono small-text">${esc((row.expected_surface || []).join(", ") || "-")}</td>
+        <td>
+          <div class="row-flex">
+            <button type="button" class="btn btn-primary btn-sm" data-run-var-live="${esc(row.variant_id)}" data-var-cloud="${esc((row.cloud_provider || "aws").toLowerCase())}" data-var-tech="${esc(row.technique_id)}">Live</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-run-var-synth="${esc(row.variant_id)}" data-var-cloud="${esc((row.cloud_provider || "aws").toLowerCase())}" data-var-tech="${esc(row.technique_id)}">Synth</button>
+          </div>
+        </td>
       </tr>
     `
     )
@@ -2885,7 +3323,7 @@ async function renderVariants(root) {
         <div class="row-flex">
           <div class="field" style="width:130px">
             <label>Seed</label>
-            ${comboHtml("var-seed", "2026", ["2026", "20261119", "42"], { mono: true, type: "number" })}
+            ${comboHtml("var-seed", "2026", ["2026", "20261119", "42"], { type: "number" })}
           </div>
           <div class="field" style="width:120px">
             <label>Holdout / Tech</label>
@@ -2923,20 +3361,58 @@ async function renderVariants(root) {
           <div class="field" style="width:240px">
             <select id="var-filter-tech">${techFilterOpts}</select>
           </div>
-          <div class="field" style="width:150px">
+          <div class="field" style="width:140px">
             <select id="var-filter-set">${setFilterOpts}</select>
           </div>
         </div>
-        <span class="small-text">Showing ${(v.variants || []).length} of ${v.filtered}</span>
+        <div class="row-flex">
+          <span class="small-text">Showing ${(v.variants || []).length} of ${v.filtered}</span>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-var-run-synth">Run All Filtered (${v.filtered}) — Synthetic</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-var-run-live">Run All Filtered — LIVE (Cloud)</button>
+        </div>
       </div>
-      <div class="table-wrap" style="max-height:440px;overflow:auto">
+      <div class="table-wrap table-wrap-full">
         <table>
-          <thead><tr><th>Variant ID</th><th>Cloud</th><th>Technique</th><th>Set</th><th>Factors</th><th>Expected Log Change</th></tr></thead>
-          <tbody>${varRows || `<tr><td colspan="6" class="muted-text">No variants found. Click Generate All 3 Clouds above.</td></tr>`}</tbody>
+          <thead><tr><th>Variant ID</th><th>Cloud</th><th>Technique</th><th>Set</th><th>Factors</th><th>Expected Log Change</th><th>Execute</th></tr></thead>
+          <tbody>${varRows || `<tr><td colspan="7" class="muted-text">No variants found. Click Generate All 3 Clouds above.</td></tr>`}</tbody>
         </table>
       </div>
     </div>
   `;
+
+  const launchVariantBatch = async (variantIds, cloudFilter, synthetic, explicitSets = null, explicitTechs = null) => {
+    try {
+      const ids = variantIds || [];
+      if (!ids.length && (!explicitTechs || !explicitTechs.length) && !explicitSets) {
+        toast("No variants match the current filter", "err");
+        return;
+      }
+      const cp = cloudFilter && cloudFilter !== "all" ? cloudFilter : "all";
+      const techList = explicitTechs || Array.from(new Set((v.variants || []).filter((x) => ids.includes(x.variant_id)).map((x) => x.technique_id)));
+      const rs = cp === "aws" ? "baseline-v1" : "multicloud-v1";
+      const bodyPayload = {
+        synthetic,
+        cloud_provider: cp,
+        techniques: techList,
+        sets: explicitSets || ["all", "benign"],
+        ruleset: rs,
+        repetitions: 1,
+      };
+      if (ids.length) bodyPayload.variant_ids = ids;
+      const job = await api("/api/campaigns/run", {
+        method: "POST",
+        body: JSON.stringify(bodyPayload),
+      });
+      STATE.campCloud = cp;
+      STATE.campMode = synthetic ? "synthetic" : (cp === "all" ? "live_gcp" : `live_${cp}`);
+      closeDrawer();
+      await navigate("campaigns");
+      attachJobStream(job.job_id);
+      toast(`${synthetic ? "Synthetic" : "Live"} execution started`);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  };
 
   document.getElementById("var-filter-cloud").onchange = (e) => {
     STATE.varFilterCloud = e.target.value;
@@ -2950,6 +3426,26 @@ async function renderVariants(root) {
   document.getElementById("var-filter-set").onchange = (e) => {
     STATE.varFilterSet = e.target.value;
     renderCurrentView();
+  };
+
+  document.getElementById("btn-var-run-synth").onclick = () => {
+    const fCloud = STATE.varFilterCloud || "all";
+    const fTechs = STATE.varFilterTech ? [STATE.varFilterTech] : activeTechs.map((t) => t.technique_id);
+    const fSets = STATE.varFilterSet ? [STATE.varFilterSet] : ["baseline", "ofat", "pairwise"];
+    launchVariantBatch([], fCloud, true, fSets, fTechs);
+  };
+  document.getElementById("btn-var-run-live").onclick = () => {
+    const first = (v.variants || [])[0];
+    const cp = STATE.varFilterCloud && STATE.varFilterCloud !== "all" ? STATE.varFilterCloud : ((first && first.cloud_provider) || "gcp");
+    const cloudTechs = STATE.varFilterTech
+      ? [STATE.varFilterTech]
+      : activeTechs.filter((t) => (t.cloud_provider || "aws") === cp).map((t) => t.technique_id);
+    if (!cloudTechs.length) {
+      toast(`Filter or select a single cloud (AWS / GCP / Azure) before running live`, "err");
+      return;
+    }
+    const fSets = STATE.varFilterSet ? [STATE.varFilterSet] : ["baseline", "ofat", "pairwise"];
+    launchVariantBatch([], cp, false, fSets, cloudTechs);
   };
 
   document.getElementById("btn-gen-variants").onclick = async (e) => {
@@ -2974,10 +3470,37 @@ async function renderVariants(root) {
     }
   };
 
+  root.querySelectorAll("[data-run-var-live]").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      launchVariantBatch([btn.dataset.runVarLive], btn.dataset.varCloud || "gcp", false);
+    };
+  });
+  root.querySelectorAll("[data-run-var-synth]").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      launchVariantBatch([btn.dataset.runVarSynth], btn.dataset.varCloud || "gcp", true);
+    };
+  });
+
   root.querySelectorAll("[data-inspect-variant]").forEach((tr) => {
     tr.onclick = () => {
       const row = (v.variants || []).find((x) => x.variant_id === tr.dataset.inspectVariant);
-      if (row) openDrawer("VARIANT", row.variant_id, `<pre class="terminal">${esc(JSON.stringify(row, null, 2))}</pre>`);
+      if (!row) return;
+      const cp = (row.cloud_provider || "aws").toLowerCase();
+      openDrawer(
+        "VARIANT",
+        row.variant_id,
+        `<div class="form-grid">
+          <div class="row-flex">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-dv-live">Run This Variant LIVE (${esc(cp.toUpperCase())})</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-dv-synth">Run Synthetic</button>
+          </div>
+          <pre class="terminal">${esc(JSON.stringify(row, null, 2))}</pre>
+        </div>`
+      );
+      document.getElementById("btn-dv-live").onclick = () => launchVariantBatch([row.variant_id], cp, false);
+      document.getElementById("btn-dv-synth").onclick = () => launchVariantBatch([row.variant_id], cp, true);
     };
   });
 }
@@ -3022,8 +3545,22 @@ async function renderCampaigns(root) {
     )
     .join("");
 
+  const campConnGcp = conns.gcp || {};
+  const campConnAz = conns.azure || {};
+  const liveStatusLines = [
+    conn.connected
+      ? `AWS ${conn.account_id}: ${(conn.descriptor || {}).read_only_mode ? "Read-Only SIEM (Blocked)" : "Sandbox Ready"}`
+      : "AWS: Offline",
+    campConnGcp.connected
+      ? `GCP ${(campConnGcp.identity || {}).project_id || ""}: ${(campConnGcp.descriptor || {}).read_only_mode ? "Read-Only SIEM (Uncheck in Connections to allow live variants)" : "Sandbox Live Ready"}`
+      : "GCP: Offline",
+    campConnAz.connected
+      ? `Azure ${(campConnAz.identity || {}).subscription_id || ""}: ${(campConnAz.descriptor || {}).read_only_mode ? "Read-Only SIEM (Blocked)" : "Sandbox Live Ready"}`
+      : "Azure: Offline",
+  ].join(" · ");
+
   root.innerHTML = `
-    <div class="grid grid-2">
+    <div class="form-grid">
       <div class="card">
         <div class="card-header">
           <h3 class="card-title">Run Configuration</h3>
@@ -3038,13 +3575,16 @@ async function renderCampaigns(root) {
         </div>
 
         <div class="form-grid">
-          <div class="grid grid-2">
+          <div class="grid grid-4">
             <div class="field">
               <label>Preset</label>
               <select id="camp-preset">
                 <option value="custom">Custom Selection</option>
-                <option value="quick">Quick AWS Sample (T1530 · Synthetic)</option>
+                <option value="all_live_cloud">All Live Attack Variants — Selected Cloud / Project</option>
+                <option value="live_gcp_safe">Live GCP Safe Variant Pack (Storage, Secret, Discovery)</option>
+                <option value="live_azure_safe">Live Azure Safe Variant Pack (Compute, KV, RBAC)</option>
                 <option value="quick_gcp">Quick GCP Sample (T1098.GCP01 · Synthetic)</option>
+                <option value="quick">Quick AWS Sample (T1530 · Synthetic)</option>
                 <option value="quick_azure">Quick Azure Sample (T1555.AZ06 · Synthetic)</option>
                 <option value="full">Full Multi-Cloud Benchmark (All Active)</option>
                 <option value="discovery">Discovery Only (T1087.004, T1526, T1580, .GCP01, .AZ01)</option>
@@ -3053,22 +3593,12 @@ async function renderCampaigns(root) {
             <div class="field">
               <label>Execution Mode</label>
               <select id="camp-mode">
-                <option value="synthetic">Synthetic Rehearsal (AWS · GCP · Azure)</option>
-                <option value="live">Live AWS Sandbox</option>
+                <option value="synthetic" ${STATE.campMode === "synthetic" ? "selected" : ""}>Synthetic Rehearsal (Offline · AWS · GCP · Azure)</option>
+                <option value="live_gcp" ${STATE.campMode === "live_gcp" ? "selected" : ""}>Live GCP Sandbox (Real APIs + Cloud Audit Logs)</option>
+                <option value="live_aws" ${STATE.campMode === "live_aws" ? "selected" : ""}>Live AWS Sandbox (Real APIs + CloudTrail)</option>
+                <option value="live_azure" ${STATE.campMode === "live_azure" ? "selected" : ""}>Live Azure Sandbox (Real ARM/KV + Activity Logs)</option>
               </select>
             </div>
-          </div>
-
-          <div id="camp-live-warn" class="notice warn hidden">
-            ${conn.connected
-      ? ((conn.descriptor || {}).read_only_mode
-          ? `AWS account <strong>${esc(conn.account_id)}</strong> is in <strong>Read-Only SIEM Mode</strong>. Live attack execution is blocked; run Synthetic Rehearsal or switch to Sandbox Mode on a test account.`
-          : `Executing live against AWS account <strong>${esc(conn.account_id)}</strong> (GCP &amp; Azure execute via Synthetic Rehearsal or Live SIEM Log Pull).`)
-      : `AWS is offline. Connect AWS in Connections for Live Sandbox runs, or use Synthetic Rehearsal for AWS, GCP &amp; Azure.`
-    }
-          </div>
-
-          <div class="grid grid-2">
             <div class="field">
               <label>Ruleset</label>
               <select id="camp-ruleset">
@@ -3088,6 +3618,10 @@ async function renderCampaigns(root) {
             </div>
           </div>
 
+          <div id="camp-live-warn" class="notice warn ${STATE.campMode === "synthetic" ? "hidden" : ""}">
+            ${esc(liveStatusLines)} — Only target your own dedicated sandbox project/account/subscription (never production).
+          </div>
+
           <div class="field">
             <div class="space-between">
               <label>Techniques (${enabledAttacks.length} active)</label>
@@ -3099,30 +3633,52 @@ async function renderCampaigns(root) {
             <div class="check-group">${techChecks || `<span class="muted-text">No enabled attacks.</span>`}</div>
           </div>
 
-          <div class="field">
-            <label>Variant Sets</label>
-            <div class="check-group">
+          <div class="space-between" style="margin-top:4px">
+            <div class="row-flex">
+              <span class="small-text" style="font-weight:600">Variant Sets:</span>
               ${["baseline", "ofat", "pairwise", "benign"]
       .map(
         (s) => `<label class="check-pill"><input type="checkbox" class="camp-set" value="${s}" ${s !== "benign" ? "checked" : ""} /> <span class="mono">${s}</span></label>`
       )
       .join("")}
             </div>
-          </div>
-
-          <div class="space-between" style="margin-top:4px">
-            <label class="check-pill"><input type="checkbox" id="camp-force" /> Force re-run existing trials</label>
-            <button type="button" class="btn btn-primary" id="btn-launch-camp">Launch Campaign</button>
+            <div class="row-flex">
+              <label class="check-pill"><input type="checkbox" id="camp-force" /> Force re-run</label>
+              <button type="button" class="btn btn-primary" id="btn-launch-camp">Launch Campaign</button>
+            </div>
           </div>
         </div>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">Output</h3>
-          <span class="badge ${STATE.jobStatus === "completed" ? "ok" : STATE.jobStatus === "failed" ? "err" : ""}" id="camp-job-badge">${esc(STATE.jobStatus.toUpperCase())}</span>
+          <div class="row-flex">
+            <span class="dot ${STATE.jobStatus === "running" ? "live-pulse" : (STATE.jobStatus === "completed" ? "" : "muted")}" id="camp-live-dot"></span>
+            <h3 class="card-title">Real-Time Live Execution &amp; Detection Stream</h3>
+            <span class="badge" id="camp-live-counters">${STATE.jobProgress?.completed || 0} / ${STATE.jobProgress?.total || 0} trials · ${STATE.jobProgress?.detected || 0} detected · ${STATE.jobProgress?.evaded || 0} evaded</span>
+          </div>
+          <div class="legend-row">
+            <span><span class="legend-dot" style="background:var(--ok)"></span>Detected</span>
+            <span><span class="legend-dot" style="background:#cf222e"></span>Evaded</span>
+            <span><span class="legend-dot" style="background:#1f2328"></span>Cumulative Rate %</span>
+          </div>
         </div>
-        <div class="terminal" id="camp-job-term" style="min-height:360px">${STATE.jobLines.length ? STATE.jobLines.map(esc).join("\n") : "Configure parameters on the left and click Launch Campaign."
+        <div id="camp-live-chart">${renderLiveCampaignSvg(STATE.jobProgress, STATE.jobSeries)}</div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="row-flex">
+            <h3 class="card-title">Campaign Execution Output</h3>
+            <span class="badge ${STATE.jobStatus === "completed" ? "ok" : STATE.jobStatus === "failed" ? "err" : ""}" id="camp-job-badge">${esc(STATE.jobStatus.toUpperCase())}</span>
+          </div>
+          <div class="row-flex">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-camp-report">View / Export Outcome Report</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-goto="logs">Inspect Logs &amp; Alerts →</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-camp-expand">${STATE.campExpanded ? "Collapse Output" : "Expand Full Screen"}</button>
+          </div>
+        </div>
+        <div class="terminal terminal-tall ${STATE.campExpanded ? "terminal-expanded" : ""}" id="camp-job-term">${STATE.jobLines.length ? STATE.jobLines.map(esc).join("\n") : "Configure parameters above and click Launch Campaign. Live streaming output appears here in full width."
     }</div>
       </div>
     </div>
@@ -3274,8 +3830,46 @@ async function renderCampaigns(root) {
   };
 
   document.getElementById("camp-mode").onchange = (e) => {
-    document.getElementById("camp-live-warn").classList.toggle("hidden", e.target.value !== "live");
+    STATE.campMode = e.target.value;
+    if (e.target.value === "live_gcp") {
+      STATE.campCloud = "gcp";
+      renderCurrentView();
+      return;
+    } else if (e.target.value === "live_aws") {
+      STATE.campCloud = "aws";
+      renderCurrentView();
+      return;
+    } else if (e.target.value === "live_azure") {
+      STATE.campCloud = "azure";
+      renderCurrentView();
+      return;
+    }
+    document.getElementById("camp-live-warn").classList.toggle("hidden", e.target.value === "synthetic");
   };
+
+  const campReportBtn = document.getElementById("btn-camp-report");
+  if (campReportBtn) {
+    campReportBtn.onclick = () => {
+      const latestRun = STATE.lastRunId || ((STATE.app.db?.run_list || [])[0] || {}).run_id || "";
+      const rs = document.getElementById("camp-ruleset")?.value || "baseline-v1";
+      openOutcomeReportDrawer({
+        runId: latestRun,
+        ruleset: rs,
+        improved: rs !== "baseline-v1" ? rs : "improved-v1",
+        cloudProvider: STATE.campCloud || "all",
+      });
+    };
+  }
+
+  const expandBtn = document.getElementById("btn-camp-expand");
+  if (expandBtn) {
+    expandBtn.onclick = () => {
+      STATE.campExpanded = !STATE.campExpanded;
+      const el = document.getElementById("camp-job-term");
+      if (el) el.classList.toggle("terminal-expanded", STATE.campExpanded);
+      expandBtn.textContent = STATE.campExpanded ? "Collapse Output" : "Expand Full Screen";
+    };
+  }
 
   document.getElementById("camp-tech-all").onclick = () => {
     root.querySelectorAll(".camp-tech").forEach((c) => (c.checked = true));
@@ -3286,11 +3880,45 @@ async function renderCampaigns(root) {
 
   document.getElementById("camp-preset").onchange = (e) => {
     const val = e.target.value;
-    if (val === "quick") {
+    if (val === "all_live_cloud") {
+      const targetCp = (STATE.campCloud && STATE.campCloud !== "all")
+        ? STATE.campCloud
+        : (campConnGcp.connected ? "gcp" : campConnAz.connected ? "azure" : "aws");
+      STATE.campCloud = targetCp;
+      STATE.campMode = `live_${targetCp}`;
+      renderCurrentView().then(() => {
+        const ps = document.getElementById("camp-preset");
+        if (ps) ps.value = "custom";
+        const rs = document.getElementById("camp-ruleset");
+        if (rs && rs.querySelector('option[value="multicloud-v1"]')) rs.value = targetCp === "aws" ? "baseline-v1" : "multicloud-v1";
+        root.querySelectorAll(".camp-tech").forEach((c) => (c.checked = true));
+        root.querySelectorAll(".camp-set").forEach((c) => (c.checked = c.value !== "benign"));
+      });
+      return;
+    }
+    if (val === "live_gcp_safe") {
+      STATE.campMode = "live_gcp";
+      document.getElementById("camp-mode").value = "live_gcp";
+      if (document.getElementById("camp-ruleset").querySelector('option[value="multicloud-v1"]')) {
+        document.getElementById("camp-ruleset").value = "multicloud-v1";
+      }
+      root.querySelectorAll(".camp-tech").forEach((c) => (c.checked = ["T1530.GCP01", "T1555.GCP06", "T1580.GCP01"].includes(c.value)));
+      root.querySelectorAll(".camp-set").forEach((c) => (c.checked = ["baseline", "ofat"].includes(c.value)));
+    } else if (val === "live_azure_safe") {
+      STATE.campMode = "live_azure";
+      document.getElementById("camp-mode").value = "live_azure";
+      if (document.getElementById("camp-ruleset").querySelector('option[value="multicloud-v1"]')) {
+        document.getElementById("camp-ruleset").value = "multicloud-v1";
+      }
+      root.querySelectorAll(".camp-tech").forEach((c) => (c.checked = ["T1580.AZ01", "T1555.AZ06", "T1098.AZ03"].includes(c.value)));
+      root.querySelectorAll(".camp-set").forEach((c) => (c.checked = ["baseline", "ofat"].includes(c.value)));
+    } else if (val === "quick") {
+      STATE.campMode = "synthetic";
       document.getElementById("camp-mode").value = "synthetic";
       root.querySelectorAll(".camp-tech").forEach((c) => (c.checked = c.value === "T1530"));
       root.querySelectorAll(".camp-set").forEach((c) => (c.checked = c.value !== "benign"));
     } else if (val === "quick_gcp") {
+      STATE.campMode = "synthetic";
       document.getElementById("camp-mode").value = "synthetic";
       if (document.getElementById("camp-ruleset").querySelector('option[value="multicloud-v1"]')) {
         document.getElementById("camp-ruleset").value = "multicloud-v1";
@@ -3298,6 +3926,7 @@ async function renderCampaigns(root) {
       root.querySelectorAll(".camp-tech").forEach((c) => (c.checked = c.value === "T1098.GCP01"));
       root.querySelectorAll(".camp-set").forEach((c) => (c.checked = c.value !== "benign"));
     } else if (val === "quick_azure") {
+      STATE.campMode = "synthetic";
       document.getElementById("camp-mode").value = "synthetic";
       if (document.getElementById("camp-ruleset").querySelector('option[value="multicloud-v1"]')) {
         document.getElementById("camp-ruleset").value = "multicloud-v1";
@@ -3305,17 +3934,19 @@ async function renderCampaigns(root) {
       root.querySelectorAll(".camp-tech").forEach((c) => (c.checked = c.value === "T1555.AZ06"));
       root.querySelectorAll(".camp-set").forEach((c) => (c.checked = c.value !== "benign"));
     } else if (val === "full") {
+      STATE.campMode = "synthetic";
       document.getElementById("camp-mode").value = "synthetic";
       root.querySelectorAll(".camp-tech").forEach((c) => (c.checked = true));
       root.querySelectorAll(".camp-set").forEach((c) => (c.checked = true));
     } else if (val === "discovery") {
       root.querySelectorAll(".camp-tech").forEach((c) => (c.checked = ["T1087.004", "T1526", "T1580", "T1580.GCP01", "T1580.AZ01"].includes(c.value)));
     }
-    document.getElementById("camp-live-warn").classList.toggle("hidden", document.getElementById("camp-mode").value !== "live");
+    document.getElementById("camp-live-warn").classList.toggle("hidden", document.getElementById("camp-mode").value === "synthetic");
   };
 
   document.getElementById("btn-launch-camp").onclick = async () => {
-    const isSynthetic = document.getElementById("camp-mode").value === "synthetic";
+    const modeVal = document.getElementById("camp-mode").value;
+    const isSynthetic = modeVal === "synthetic";
     const checkedBoxes = Array.from(root.querySelectorAll(".camp-tech:checked"));
     const techniques = checkedBoxes.map((c) => c.value);
     const sets = Array.from(root.querySelectorAll(".camp-set:checked")).map((c) => c.value);
@@ -3323,34 +3954,23 @@ async function renderCampaigns(root) {
       toast("Select at least one technique and one variant set", "err");
       return;
     }
-    const pickedClouds = new Set(checkedBoxes.map((c) => c.dataset.cloud || "aws"));
-    if (!isSynthetic) {
-      if (pickedClouds.has("gcp") || pickedClouds.has("azure")) {
-        toast("Live sandbox execution supports AWS techniques only; select Synthetic Rehearsal for GCP/Azure", "err");
-        return;
-      }
-      if (!conn.connected) {
-        toast("Connect AWS before running live campaign", "err");
-        return;
-      }
-      if ((conn.descriptor || {}).read_only_mode) {
-        toast("Read-Only SIEM Mode is enabled — live attacks are blocked; run Synthetic Rehearsal instead", "err");
-        return;
-      }
+    try {
+      const res = await api("/api/campaigns/run", {
+        method: "POST",
+        body: JSON.stringify({
+          synthetic: isSynthetic,
+          cloud_provider: campCloud,
+          techniques,
+          sets,
+          repetitions: Number(document.getElementById("camp-reps").value || 1),
+          ruleset: document.getElementById("camp-ruleset").value,
+          force: document.getElementById("camp-force").checked,
+        }),
+      });
+      attachJobStream(res.job_id, "camp-job-term");
+    } catch (err) {
+      toast(err.message, "err");
     }
-    const res = await api("/api/campaigns/run", {
-      method: "POST",
-      body: JSON.stringify({
-        synthetic: isSynthetic,
-        cloud_provider: campCloud,
-        techniques,
-        sets,
-        repetitions: Number(document.getElementById("camp-reps").value || 1),
-        ruleset: document.getElementById("camp-ruleset").value,
-        force: document.getElementById("camp-force").checked,
-      }),
-    });
-    attachJobStream(res.job_id, "camp-job-term");
   };
 
   document.getElementById("cl-mode").onchange = async (e) => {
@@ -3443,6 +4063,8 @@ function attachJobStream(jobId, targetElementId = "camp-job-term", prepareFn = n
   STATE.activeJobId = jobId;
   STATE.jobStatus = "running";
   STATE.jobLines = [`Attached to ${jobId}...`];
+  STATE.jobProgress = { completed: 0, total: 0, succeeded: 0, detected: 0, evaded: 0, failed: 0, detection_rate: 0 };
+  STATE.jobSeries = [];
   if (prepareFn) prepareFn();
 
   const badgeEl = document.getElementById("camp-job-badge");
@@ -3450,6 +4072,8 @@ function attachJobStream(jobId, targetElementId = "camp-job-term", prepareFn = n
     badgeEl.className = "badge";
     badgeEl.textContent = "RUNNING";
   }
+  const dotEl = document.getElementById("camp-live-dot");
+  if (dotEl) dotEl.className = "dot live-pulse";
 
   const renderTerm = () => {
     const el = document.getElementById(targetElementId);
@@ -3458,7 +4082,17 @@ function attachJobStream(jobId, targetElementId = "camp-job-term", prepareFn = n
       el.scrollTop = el.scrollHeight;
     }
   };
+  const renderLiveChart = () => {
+    const cnt = document.getElementById("camp-live-counters");
+    if (cnt && STATE.jobProgress) {
+      const p = STATE.jobProgress;
+      cnt.textContent = `${p.completed || 0} / ${p.total || 0} trials · ${p.detected || 0} detected · ${p.evaded || 0} evaded (${p.detection_rate ?? 0}%)`;
+    }
+    const chart = document.getElementById("camp-live-chart");
+    if (chart) chart.innerHTML = renderLiveCampaignSvg(STATE.jobProgress, STATE.jobSeries);
+  };
   renderTerm();
+  renderLiveChart();
 
   const es = new EventSource(withTokenQuery(`/api/jobs/${jobId}/stream`));
   es.onmessage = async (event) => {
@@ -3467,16 +4101,30 @@ function attachJobStream(jobId, targetElementId = "camp-job-term", prepareFn = n
       STATE.jobLines.push(msg.line);
       renderTerm();
     }
+    if (msg.progress) {
+      STATE.jobProgress = msg.progress;
+    }
+    if (Array.isArray(msg.series)) {
+      STATE.jobSeries = msg.series;
+    } else if (msg.point) {
+      STATE.jobSeries.push(msg.point);
+    }
+    if (msg.progress || msg.point || msg.series) {
+      renderLiveChart();
+    }
     if (msg.done) {
       es.close();
       STATE.jobStatus = msg.status || "done";
+      if (msg.result && msg.result.run_id) STATE.lastRunId = msg.result.run_id;
       const badge = document.getElementById("camp-job-badge");
       if (badge) {
         badge.className = `badge ${msg.status === "completed" ? "ok" : "err"}`;
         badge.textContent = String(STATE.jobStatus).toUpperCase();
       }
+      const d = document.getElementById("camp-live-dot");
+      if (d) d.className = `dot ${msg.status === "completed" ? "" : "err"}`;
       await refreshGlobalState();
-      if (msg.status === "completed") toast("Job finished");
+      if (msg.status === "completed") toast("Campaign finished — Outcome Report ready");
       else if (msg.error) toast(msg.error, "err");
     }
   };
@@ -3522,6 +4170,7 @@ async function renderProxy(root) {
       ...(ev.matched_static || []).map((m) => `static:${m.native_id || m.title}`),
       ...(ev.matched_dynamic || []).map((m) => `${m.rule_id}`),
     ];
+    const hasDet = matched.length > 0 || ev.action_taken === "alerted" || ev.action_taken === "blocked";
     return `
       <tr class="clickable" data-pe-idx="${idx}">
         <td class="mono small-text">${esc((ev.timestamp || "").replace("T", " ").slice(0, 19))}</td>
@@ -3532,6 +4181,7 @@ async function renderProxy(root) {
         <td class="mono small-text">${esc(ev.service || "-")}.${esc(ev.operation || "-")}</td>
         <td class="mono small-text">${esc(ev.principal || "-")}</td>
         <td>${matched.length ? `<span class="badge err">${esc(matched.join(", "))}</span>` : `<span class="badge">clean</span>`}</td>
+        <td>${hasDet ? `<button type="button" class="btn btn-primary btn-sm" data-atk-proxy="${esc(ev.proxy_event_id)}">Attack Detection</button>` : `<span class="muted-text small-text">-</span>`}</td>
       </tr>
     `;
   };
@@ -3552,7 +4202,7 @@ async function renderProxy(root) {
     .join("");
 
   root.innerHTML = `
-    <div class="grid grid-4" style="margin-bottom:16px">
+      <div class="grid grid-4" style="margin-bottom:14px">
       <div class="kpi">
         <div class="kpi-label">Intercepted</div>
         <div class="kpi-value mono" id="proxy-kpi-total">${stats.total_events || 0}</div>
@@ -3575,10 +4225,37 @@ async function renderProxy(root) {
       </div>
     </div>
 
-    <div class="card" style="margin-bottom:16px">
-      <div class="card-header" style="margin-bottom:8px">
+    <div class="grid grid-2" style="margin-bottom:14px">
+      <div class="card">
+        <div class="card-header" style="margin-bottom:8px">
+          <div class="row-flex">
+            <span class="dot ${st.running ? "live-pulse" : "muted"}"></span>
+            <h3 class="card-title">Real-Time Proxy Risk &amp; Alert Stream</h3>
+          </div>
+          <div class="legend-row">
+            <span><span class="legend-dot" style="background:var(--ok)"></span>Allowed</span>
+            <span><span class="legend-dot" style="background:#9a6700"></span>Alerted</span>
+            <span><span class="legend-dot" style="background:#cf222e"></span>Blocked</span>
+          </div>
+        </div>
+        <div id="proxy-live-chart">${renderLiveProxyTimelineSvg(events, cfg.block_risk_threshold ?? 70)}</div>
+      </div>
+
+      <div class="card">
+        <div class="card-header" style="margin-bottom:8px">
+          <div>
+            <h3 class="card-title">Captured Traffic &amp; Detections by Cloud</h3>
+            <div class="card-sub">Live breakdown of observed vs flagged traffic across cloud APIs &amp; HTTP apps</div>
+          </div>
+        </div>
+        <div id="proxy-cloud-chart">${renderCloudDecisionChartSvg(events)}</div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:14px">
+      <div class="card-header" style="margin-bottom:10px">
         <div class="row-flex">
-          <h3 class="card-title">Proxy Control</h3>
+          <h3 class="card-title">Proxy Capture &amp; Attack Controls</h3>
           <span class="badge ${st.running ? "ok" : ""}">${st.running ? `LIVE ${esc(st.listen_url)}` : "STOPPED"}</span>
         </div>
         <div class="row-flex">
@@ -3586,7 +4263,7 @@ async function renderProxy(root) {
       ? `<button type="button" class="btn btn-danger btn-sm" id="btn-proxy-stop">Stop</button>`
       : `<button type="button" class="btn btn-primary btn-sm" id="btn-proxy-start">Start Proxy</button>`
     }
-          <div style="width:155px">
+          <div style="width:165px">
             <select id="proxy-sim-scenario">
               <option value="mixed" ${STATE.proxySimScenario === "mixed" ? "selected" : ""}>Mixed Burst (AWS)</option>
               <option value="multicloud_mixed" ${STATE.proxySimScenario === "multicloud_mixed" ? "selected" : ""}>Multi-Cloud Mixed</option>
@@ -3597,21 +4274,82 @@ async function renderProxy(root) {
               <option value="webapp_attack" ${STATE.proxySimScenario === "webapp_attack" ? "selected" : ""}>Web Probes</option>
             </select>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-proxy-sim">Send Sample</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-proxy-sim">Capture Sample Burst</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-px-attack-latest">Attack Latest Detection</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btn-proxy-clear">Clear</button>
         </div>
       </div>
 
-      <details class="fold">
+      <div class="grid grid-4" style="gap:10px;margin-bottom:10px;padding:10px;background:var(--bg-subtle);border:1px solid var(--border-light);border-radius:var(--radius)">
+        <div class="field">
+          <label>Capture Probe Target</label>
+          <select id="px-probe-preset">
+            <option value="aws|s3|GetObject|/|curl/8.4.0">AWS S3 GetObject (curl)</option>
+            <option value="aws|iam|ListUsers|/|aws-cli/2.17.0">AWS IAM ListUsers</option>
+            <option value="aws|iam|CreateAccessKey|/|Terraform/1.9">AWS IAM CreateAccessKey</option>
+            <option value="gcp|storage.googleapis.com|storage.objects.get|/storage/v1/b/canary/o/canary.txt|curl/8.4.0">GCP Storage objects.get</option>
+            <option value="gcp|secretmanager.googleapis.com|AccessSecretVersion|/v1/projects/lab/secrets/dummy/versions/latest:access|python-requests/2.31">GCP SecretManager Access</option>
+            <option value="azure|Microsoft.KeyVault|SecretGet|/secrets/lab-secret?api-version=7.4|AZURECLI/2.64">Azure KeyVault SecretGet</option>
+            <option value="unknown|http_app|GET /.env|/.env|curl/8.4.0">Web App Sensitive Path (/.env)</option>
+            <option value="unknown|http_app|GET /api/files|/api/files?name=../../etc/passwd|python-requests/2.31">Web App Traversal Probe</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Operation / Path</label>
+          <input id="px-probe-op" value="GetObject" />
+        </div>
+        <div class="field">
+          <label>Client User-Agent</label>
+          <input id="px-probe-ua" value="curl/8.4.0" />
+        </div>
+        <div class="field" style="justify-content:flex-end">
+          <button type="button" class="btn btn-primary" id="btn-px-send-probe">Capture &amp; Detect Probe</button>
+        </div>
+      </div>
+
+      <details class="fold" ${events.length === 0 ? "open" : ""}>
+        <summary>How to Route Live Traffic Through This Proxy (GCP / AWS / Windows / Web Apps)</summary>
+        <div class="form-grid" style="margin-top:8px">
+          <div class="small-text">
+            1. Click <strong>Start Proxy</strong> above (runs on <code>${esc(st.listen_url || "http://127.0.0.1:8888")}</code>).
+            2. Or click <strong>Send Sample</strong> right now to inspect multi-cloud HTTP probes without configuring external clients.
+            3. For real SDK/CLI HTTP traffic, set proxy environment variables (PowerShell or Cloud Shell) or point your tool/app to <code>${esc(st.listen_url || "http://127.0.0.1:8888")}</code>:
+          </div>
+          <div class="grid grid-2">
+            <div>
+              <div class="space-between" style="margin-bottom:4px">
+                <span class="small-text"><strong>Windows PowerShell (forward HTTPS/HTTP proxy)</strong></span>
+                <button type="button" class="btn btn-secondary btn-sm" data-copy="$env:HTTP_PROXY=&quot;${esc(st.listen_url || "http://127.0.0.1:8888")}&quot;; $env:HTTPS_PROXY=&quot;${esc(st.listen_url || "http://127.0.0.1:8888")}&quot;">Copy</button>
+              </div>
+              <pre class="terminal" style="margin:0">$env:HTTP_PROXY="${esc(st.listen_url || "http://127.0.0.1:8888")}"
+$env:HTTPS_PROXY="${esc(st.listen_url || "http://127.0.0.1:8888")}"
+curl.exe -x "${esc(st.listen_url || "http://127.0.0.1:8888")}" "http://127.0.0.1:8888/health"</pre>
+            </div>
+            <div>
+              <div class="space-between" style="margin-bottom:4px">
+                <span class="small-text"><strong>GCP / AWS CLI / WebApp Reverse Inspection</strong></span>
+                <button type="button" class="btn btn-secondary btn-sm" data-copy="aws iam list-users --endpoint-url ${esc(st.listen_url || "http://127.0.0.1:8888")}">Copy AWS</button>
+              </div>
+              <pre class="terminal" style="margin:0"># AWS CLI L7 reverse endpoint:
+aws iam list-users --endpoint-url ${esc(st.listen_url || "http://127.0.0.1:8888")}
+# HTTP reverse proxy to a local app (set Upstream URL above):
+curl "${esc(st.listen_url || "http://127.0.0.1:8888")}/admin/.env"
+# Note: HTTPS CONNECT without TLS MITM logs destination metadata; use Upstream/HTTP or Test Sample for full L7 paths.</pre>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <details class="fold" style="margin-top:8px">
         <summary>Settings · ${esc(cfg.mode || "observe")} · ${esc(cfg.ruleset_version || "enhanced-v1")} · port ${esc(cfg.port || 8888)}</summary>
         <div class="grid grid-3" style="gap:12px;margin-top:8px">
           <div class="field">
             <label>Host</label>
-            ${comboHtml("px-host", cfg.host || "127.0.0.1", ["127.0.0.1", "::1"], { mono: true })}
+            ${comboHtml("px-host", cfg.host || "127.0.0.1", ["127.0.0.1", "::1"])}
           </div>
           <div class="field">
             <label>Port</label>
-            ${comboHtml("px-port", cfg.port || 8888, ["8888", "8080", "9000", "3128"], { mono: true, type: "number" })}
+            ${comboHtml("px-port", cfg.port || 8888, ["8888", "8080", "9000", "3128"], { type: "number" })}
           </div>
           <div class="field">
             <label>Mode</label>
@@ -3632,7 +4370,7 @@ async function renderProxy(root) {
       { value: "45", hint: "Strict (45)" },
       { value: "70", hint: "Default (70)" },
       { value: "85", hint: "Critical (85)" },
-    ], { mono: true, type: "number" })}
+    ], { type: "number" })}
           </div>
           <div class="field">
             <label>Upstream App URL</label>
@@ -3640,7 +4378,7 @@ async function renderProxy(root) {
       { value: "", label: "(Local Echo)", hint: "Demo" },
       { value: "http://127.0.0.1:8000", hint: "Local App" },
       { value: "https://iam.amazonaws.com", hint: "AWS IAM" },
-    ], { mono: true, placeholder: "Optional http(s)://..." })}
+    ])}
           </div>
         </div>
         <div class="space-between" style="margin-top:12px">
@@ -3692,16 +4430,16 @@ async function renderProxy(root) {
 
       ${STATE.proxyTab === "traffic"
       ? `
-        <div class="table-wrap" style="max-height:460px;overflow:auto">
+        <div class="table-wrap table-wrap-full">
           <table>
-            <thead><tr><th>Time</th><th>Type</th><th>Action</th><th>Risk</th><th>Target</th><th>Service / Operation</th><th>Principal</th><th>Detections</th></tr></thead>
-            <tbody id="proxy-events-tbody">${events.map(eventRowHtml).join("") || `<tr><td colspan="8" class="muted-text">No intercepted requests yet. Start the proxy and click "Send Sample Traffic" or point AWS CLI / curl here.</td></tr>`}</tbody>
+            <thead><tr><th>Time</th><th>Type</th><th>Action</th><th>Risk</th><th>Target</th><th>Service / Operation</th><th>Principal</th><th>Detections</th><th>Stress Test</th></tr></thead>
+            <tbody id="proxy-events-tbody">${events.map(eventRowHtml).join("") || `<tr><td colspan="9" class="muted-text">No intercepted requests yet. Start Proxy and either click Capture &amp; Detect Probe / Capture Sample Burst or route CLI traffic to ${esc(st.listen_url || "http://127.0.0.1:8888")}.</td></tr>`}</tbody>
           </table>
         </div>
       `
       : STATE.proxyTab === "baselines"
         ? `
-        <div class="table-wrap" style="max-height:460px;overflow:auto">
+        <div class="table-wrap table-wrap-full">
           <table>
             <thead><tr><th>Principal</th><th>Clean Reqs</th><th>Known User-Agents</th><th>Known Regions</th><th>Known Services</th><th>Last Seen</th></tr></thead>
             <tbody>${profileRows || `<tr><td colspan="6" class="muted-text">No baselines learned yet.</td></tr>`}</tbody>
@@ -3711,22 +4449,27 @@ async function renderProxy(root) {
         : `
         <div class="form-grid">
           <div class="field">
-            <label>1. AWS CLI via Live Proxy (Reverse Endpoint Inspection)</label>
-            <pre class="terminal">aws iam list-users --endpoint-url ${esc(st.listen_url || "http://127.0.0.1:8888")}</pre>
+            <label>1. Windows PowerShell Forward Proxy (curl / Terraform / gcloud / Python)</label>
+            <pre class="terminal">$env:HTTP_PROXY="${esc(st.listen_url || "http://127.0.0.1:8888")}"
+$env:HTTPS_PROXY="${esc(st.listen_url || "http://127.0.0.1:8888")}"
+# For gcloud CLI:
+gcloud config set proxy/type http
+gcloud config set proxy/address 127.0.0.1
+gcloud config set proxy/port ${esc(cfg.port || 8888)}</pre>
           </div>
           <div class="field">
-            <label>2. Python boto3 SDK via Live Proxy</label>
-            <pre class="terminal">import boto3
+            <label>2. AWS CLI &amp; Python boto3 SDK (Full HTTP L7 Header + Action Inspection)</label>
+            <pre class="terminal">aws iam list-users --endpoint-url ${esc(st.listen_url || "http://127.0.0.1:8888")}
+
+# Python boto3:
+import boto3
 iam = boto3.client("iam", endpoint_url="${esc(st.listen_url || "http://127.0.0.1:8888")}")
 iam.list_users()</pre>
           </div>
           <div class="field">
-            <label>3. Forward HTTP Proxy / Cloud Web App Reverse Proxy</label>
-            <pre class="terminal"># Forward proxy for curl / Terraform / apps:
-export HTTP_PROXY=${esc(st.listen_url || "http://127.0.0.1:8888")}
-export HTTPS_PROXY=${esc(st.listen_url || "http://127.0.0.1:8888")}
-
-# Or set "Reverse Upstream URL" above (e.g. http://localhost:8000) and send app traffic to ${esc(st.listen_url || "http://127.0.0.1:8888")}</pre>
+            <label>3. Reverse Proxy for Web Apps / Simulated Cloud HTTP Probes</label>
+            <pre class="terminal"># Set Upstream App URL in Settings above (e.g. http://127.0.0.1:8000), then point browser/curl to:
+curl "${esc(st.listen_url || "http://127.0.0.1:8888")}/.env"</pre>
           </div>
         </div>
       `
@@ -3817,6 +4560,142 @@ export HTTPS_PROXY=${esc(st.listen_url || "http://127.0.0.1:8888")}
     await renderCurrentView();
   };
 
+  const runAttackOnDetection = async (proxyEventId, autoHarden = false) => {
+    try {
+      const resAtk = await api("/api/proxy/attack-detection", {
+        method: "POST",
+        body: JSON.stringify({ proxy_event_id: proxyEventId || "", auto_harden: autoHarden, record_traffic: true }),
+      });
+      await refreshGlobalState();
+      const s = resAtk.summary || {};
+      const src = resAtk.source_event || {};
+      const probeRows = (resAtk.probes || []).map((p) => `
+        <tr>
+          <td class="small-text"><strong>${esc(p.probe_label)}</strong></td>
+          <td class="mono small-text">${esc(p.operation || p.target)}</td>
+          <td class="mono small-text">${esc(p.user_agent)}</td>
+          <td class="mono">${Number(p.risk_score || 0).toFixed(0)}</td>
+          <td>${p.bypassed ? `<span class="badge err">EVADED</span>` : `<span class="badge ok">${esc(p.action_taken || "CAUGHT")}</span>`}</td>
+          <td class="small-text">${p.matched_rules?.length ? esc(p.matched_rules.join(", ")) : "-"}</td>
+        </tr>
+      `).join("");
+      const chartItems = [
+        { label: "Caught / Blocked", ratio: s.total_attacks ? s.caught / s.total_attacks : 0, color: "var(--ok)", meta: `${s.caught}/${s.total_attacks}` },
+        { label: "Evaded / Bypassed", ratio: s.total_attacks ? s.evaded / s.total_attacks : 0, color: "#cf222e", meta: `${s.evaded}/${s.total_attacks}` },
+      ];
+      if (autoHarden) {
+        chartItems.push({ label: "After Hardening", ratio: s.total_attacks ? s.after_caught / s.total_attacks : 0, color: "#1f2328", meta: `${s.after_caught}/${s.total_attacks}` });
+      }
+      openDrawer(
+        "ATTACK PROXY DETECTION",
+        `${String(src.cloud_provider || "web").toUpperCase()} · ${src.service}.${src.operation}`,
+        `
+          <div class="form-grid">
+            <div class="grid grid-4">
+              <div class="kpi"><div class="kpi-label">Attacks Fired</div><div class="kpi-value mono">${s.total_attacks || 0}</div></div>
+              <div class="kpi"><div class="kpi-label">Caught</div><div class="kpi-value mono">${s.caught || 0}</div></div>
+              <div class="kpi"><div class="kpi-label">Bypassed</div><div class="kpi-value mono">${s.evaded || 0}</div></div>
+              <div class="kpi"><div class="kpi-label">Evasion Rate</div><div class="kpi-value mono">${s.evasion_rate ?? 0}%</div></div>
+            </div>
+            <div class="card" style="padding:12px">
+              ${renderBarChartSvg(chartItems, { valueLabel: "Bypass Stress Test" })}
+            </div>
+            <div class="row-flex">
+              ${s.evaded > 0 && ["aws", "gcp", "azure"].includes(src.cloud_provider)
+                ? `<button type="button" class="btn btn-primary btn-sm" id="btn-atk-harden">Harden Rule Against Evasions (enhanced-v1)</button>`
+                : ""
+              }
+              ${resAtk.suggested_technique_id && resAtk.cloud_sandbox_ready
+                ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-atk-run-cloud">Run ${esc(resAtk.suggested_technique_id)} Variants LIVE on ${esc(String(src.cloud_provider).toUpperCase())}</button>`
+                : ""
+              }
+            </div>
+            ${resAtk.hardened_rule ? `<div class="notice ok">Generated rule: <strong>${esc(resAtk.hardened_rule.title)}</strong> (${s.evaded} missed -> ${s.after_evaded} missed after hardening)</div><pre class="terminal" style="max-height:190px">${esc(resAtk.hardened_rule.yaml || "")}</pre>` : ""}
+            <div class="table-wrap" style="max-height:310px;overflow:auto">
+              <table>
+                <thead><tr><th>Attack Mutation</th><th>Operation / Target</th><th>Tool</th><th>Risk</th><th>Result</th><th>Fired Rules</th></tr></thead>
+                <tbody>${probeRows}</tbody>
+              </table>
+            </div>
+          </div>
+        `
+      );
+      const bh = document.getElementById("btn-atk-harden");
+      if (bh) bh.onclick = () => runAttackOnDetection(src.proxy_event_id, true);
+      const bc = document.getElementById("btn-atk-run-cloud");
+      if (bc && resAtk.suggested_technique_id) {
+        bc.onclick = async () => {
+          const cp = src.cloud_provider;
+          const job = await api("/api/campaigns/run", {
+            method: "POST",
+            body: JSON.stringify({
+              synthetic: false,
+              cloud_provider: cp,
+              techniques: [resAtk.suggested_technique_id],
+              sets: ["baseline", "ofat", "pairwise"],
+              ruleset: cp === "aws" ? "baseline-v1" : "multicloud-v1",
+            }),
+          });
+          closeDrawer();
+          STATE.campCloud = cp;
+          STATE.campMode = `live_${cp}`;
+          await navigate("campaigns");
+          attachJobStream(job.job_id);
+        };
+      }
+      if (STATE.view === "proxy") await renderCurrentView();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  };
+
+  const presetSel = document.getElementById("px-probe-preset");
+  if (presetSel) {
+    presetSel.onchange = (e) => {
+      const parts = String(e.target.value || "").split("|");
+      const opInp = document.getElementById("px-probe-op");
+      const uaInp = document.getElementById("px-probe-ua");
+      if (opInp && parts[2]) opInp.value = parts[2];
+      if (uaInp && parts[4]) uaInp.value = parts[4];
+    };
+  }
+  const sendProbeBtn = document.getElementById("btn-px-send-probe");
+  if (sendProbeBtn) {
+    sendProbeBtn.onclick = async (e) => {
+      e.target.disabled = true;
+      try {
+        await saveProxyForm();
+        const parts = String(document.getElementById("px-probe-preset").value || "").split("|");
+        const opVal = document.getElementById("px-probe-op").value.trim();
+        const uaVal = document.getElementById("px-probe-ua").value.trim();
+        const cp = parts[0] || "aws";
+        const svc = parts[1] || "iam";
+        const pathVal = opVal.startsWith("/") ? opVal : (parts[3] || "/");
+        const resProbe = await api("/api/proxy/probe", {
+          method: "POST",
+          body: JSON.stringify({
+            cloud_provider: cp,
+            service: svc,
+            operation: opVal || parts[2] || "GetObject",
+            path: pathVal,
+            user_agent: uaVal || parts[4] || "curl/8.4.0",
+          }),
+        });
+        await refreshGlobalState();
+        toast(`Captured (${resProbe.action_taken} · risk ${Number(resProbe.risk_score || 0).toFixed(0)})`);
+        await renderCurrentView();
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        e.target.disabled = false;
+      }
+    };
+  }
+  const atkLatestBtn = document.getElementById("btn-px-attack-latest");
+  if (atkLatestBtn) {
+    atkLatestBtn.onclick = () => runAttackOnDetection("", false);
+  }
+
   if (STATE.proxyTab === "traffic") {
     const applyFilter = () => {
       STATE.proxyCloud = document.getElementById("px-filter-cloud").value;
@@ -3837,12 +4716,32 @@ export HTTPS_PROXY=${esc(st.listen_url || "http://127.0.0.1:8888")}
       navigate("campaigns");
     };
 
-    root.querySelectorAll("[data-pe-idx]").forEach((tr) => {
-      tr.onclick = () => {
-        const ev = events[Number(tr.dataset.peIdx)];
-        if (ev) openDrawer("PROXY EVENT", `${ev.service}.${ev.operation}`, `<pre class="terminal">${esc(JSON.stringify(ev, null, 2))}</pre>`);
-      };
-    });
+    const bindProxyRows = () => {
+      root.querySelectorAll("[data-atk-proxy]").forEach((btn) => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          runAttackOnDetection(btn.dataset.atkProxy, false);
+        };
+      });
+      root.querySelectorAll("[data-pe-idx]").forEach((tr) => {
+        tr.onclick = () => {
+          const ev = events[Number(tr.dataset.peIdx)];
+          if (!ev) return;
+          const matched = (ev.matched_static?.length || ev.matched_dynamic?.length);
+          openDrawer(
+            "PROXY EVENT",
+            `${ev.service}.${ev.operation}`,
+            `<div class="form-grid">
+              ${matched ? `<div class="row-flex"><button type="button" class="btn btn-primary btn-sm" id="btn-drawer-atk-det">Attack This Detection (Evasion Probes)</button></div>` : ""}
+              <pre class="terminal">${esc(JSON.stringify(ev, null, 2))}</pre>
+            </div>`
+          );
+          const b = document.getElementById("btn-drawer-atk-det");
+          if (b) b.onclick = () => runAttackOnDetection(ev.proxy_event_id, false);
+        };
+      });
+    };
+    bindProxyRows();
   } else if (STATE.proxyTab === "baselines") {
     root.querySelectorAll("[data-prof-idx]").forEach((tr) => {
       tr.onclick = () => {
@@ -3866,6 +4765,12 @@ export HTTPS_PROXY=${esc(st.listen_url || "http://127.0.0.1:8888")}
           const tbody = document.getElementById("proxy-events-tbody");
           if (tbody) {
             tbody.innerHTML = events.slice(0, 100).map(eventRowHtml).join("");
+            tbody.querySelectorAll("[data-atk-proxy]").forEach((btn) => {
+              btn.onclick = (e) => {
+                e.stopPropagation();
+                runAttackOnDetection(btn.dataset.atkProxy, false);
+              };
+            });
             tbody.querySelectorAll("[data-pe-idx]").forEach((tr) => {
               tr.onclick = () => {
                 const row = events[Number(tr.dataset.peIdx)];
@@ -3873,6 +4778,10 @@ export HTTPS_PROXY=${esc(st.listen_url || "http://127.0.0.1:8888")}
               };
             });
           }
+          const chartEl = document.getElementById("proxy-live-chart");
+          if (chartEl) chartEl.innerHTML = renderLiveProxyTimelineSvg(events, cfg.block_risk_threshold ?? 70);
+          const cChartEl = document.getElementById("proxy-cloud-chart");
+          if (cChartEl) cChartEl.innerHTML = renderCloudDecisionChartSvg(events);
           const kpiTotal = document.getElementById("proxy-kpi-total");
           if (kpiTotal) kpiTotal.textContent = String(Number(kpiTotal.textContent || 0) + 1);
           if (ev.action_taken === "alerted") {
@@ -3923,7 +4832,12 @@ async function renderRules(root) {
         <td>${esc(r.title)}</td>
         <td><span class="badge">${esc(r.level || "-")}</span></td>
         <td class="mono small-text">${esc(r.loader)}</td>
-        <td>${r.ruleset_version === "custom-v1" ? `<button type="button" class="btn btn-danger btn-sm" data-del-rule="${esc(r.path || r.native_id)}">Delete</button>` : `<span class="small-text">Inspect</span>`}</td>
+        <td>
+          <div class="row-flex">
+            <button type="button" class="btn btn-primary btn-sm" data-test-rule="${esc(r.rule_id)}">Test Rule</button>
+            ${r.ruleset_version === "custom-v1" ? `<button type="button" class="btn btn-danger btn-sm" data-del-rule="${esc(r.path || r.native_id)}">Delete</button>` : ""}
+          </div>
+        </td>
       </tr>
     `
     )
@@ -4057,11 +4971,11 @@ async function renderRules(root) {
             </div>
             <div class="field">
               <label>Window (seconds)</label>
-              ${comboHtml("dyn-win", "60", ["30", "60", "120", "300", "600"], { mono: true, type: "number" })}
+              ${comboHtml("dyn-win", "60", ["30", "60", "120", "300", "600"], { type: "number" })}
             </div>
             <div class="field">
               <label>Threshold</label>
-              ${comboHtml("dyn-thr", "3", ["2", "3", "4", "6", "10"], { mono: true, type: "number" })}
+              ${comboHtml("dyn-thr", "3", ["2", "3", "4", "6", "10"], { type: "number" })}
             </div>
             <div class="field">
               <label>Config JSON</label>
@@ -4080,10 +4994,13 @@ async function renderRules(root) {
 
       <div class="card" style="margin-bottom:16px">
         <div class="card-header">
-          <h3 class="card-title">Dynamic Behavioral Rules</h3>
+          <div>
+            <h3 class="card-title">Dynamic Behavioral Rules</h3>
+            <div class="card-sub">Detects velocity bursts, attack sequences, user-agent/region drift, and web probes beyond single static Sigma rules. Click <strong>Run Batch Dynamic Replay</strong> to evaluate all captured events.</div>
+          </div>
           <div class="row-flex">
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-dyn-replay">Run Batch Dynamic Replay</button>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-dyn-toggle-add">${STATE.showAddDynRule ? "Hide Form" : "+ Add Dynamic Rule"}</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-dyn-replay">Run Batch Dynamic Replay</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-dyn-toggle-add">${STATE.showAddDynRule ? "Hide Form" : "+ Add Dynamic Rule"}</button>
           </div>
         </div>
         <div class="table-wrap" style="max-height:320px;overflow:auto">
@@ -4146,12 +5063,12 @@ async function renderRules(root) {
               </div>
               <div class="field">
                 <label>Filename</label>
-                ${comboHtml("rule-fname", "custom-vpc-enum.yml", ["custom-vpc-enum.yml", "custom-secrets-enum.yml", "custom-s3-probe.yml", "custom-gcp-sa-key.yml", "custom-gcp-secret.yml", "custom-azure-keyvault.yml", "custom-azure-rbac.yml", "custom-rule.yml"], { mono: true })}
+                ${comboHtml("rule-fname", "custom-vpc-enum.yml", ["custom-vpc-enum.yml", "custom-secrets-enum.yml", "custom-s3-probe.yml", "custom-gcp-sa-key.yml", "custom-gcp-secret.yml", "custom-azure-keyvault.yml", "custom-azure-rbac.yml", "custom-rule.yml"])}
               </div>
             </div>
             <div class="field">
               <label>Sigma YAML</label>
-              <textarea class="mono" id="rule-yaml" rows="11">${esc(SIGMA_TEMPLATES.vpc.yaml)}</textarea>
+              <textarea class="code-editor" id="rule-yaml" rows="11">${esc(SIGMA_TEMPLATES.vpc.yaml)}</textarea>
             </div>
             <div>
               <button type="button" class="btn btn-primary" id="btn-save-rule">Save & Replay</button>
@@ -4191,9 +5108,9 @@ async function renderRules(root) {
           </div>
         </div>
 
-        <div class="table-wrap" style="max-height:460px;overflow:auto">
+        <div class="table-wrap table-wrap-full">
           <table>
-            <thead><tr><th>Ruleset</th><th>Technique</th><th>Title</th><th>Level</th><th>Loader</th><th></th></tr></thead>
+            <thead><tr><th>Ruleset</th><th>Technique</th><th>Title</th><th>Level</th><th>Loader</th><th>Test / Actions</th></tr></thead>
             <tbody>${ruleRows || `<tr><td colspan="6" class="muted-text">No matching rules.</td></tr>`}</tbody>
           </table>
         </div>
@@ -4205,53 +5122,18 @@ async function renderRules(root) {
           ? renderDynamicTab()
           : `
       <div class="card">
-        <div class="card-header"><h3 class="card-title">Cost & Detection Thresholds</h3></div>
-        <div class="form-grid" style="max-width:760px">
-          <div class="grid grid-2">
+        <div class="card-header"><h3 class="card-title">Cost &amp; Detection Thresholds</h3></div>
+        <div class="form-grid">
+          <div class="grid grid-3">
             <div class="field">
               <label>Monthly Cloud Lab Budget (USD)</label>
-              ${comboHtml("th-budget", th.budget_usd ?? 50, ["10", "25", "50", "100", "250"], { mono: true, type: "number" })}
+              ${comboHtml("th-budget", th.budget_usd ?? 50, ["10", "25", "50", "100", "250"], { type: "number" })}
             </div>
             <div class="field">
               <label>Log Retention</label>
               <select id="th-retention">
                 ${[7, 14, 30, 90, 365].map((d) => `<option value="${d}" ${(th.log_retention_days ?? 30) === d ? "selected" : ""}>${d} days</option>`).join("")}
               </select>
-            </div>
-          </div>
-
-          <div class="grid grid-2">
-            <div class="field">
-              <label>Min Detection Rate Gate</label>
-              ${comboHtml("th-min-det", th.min_detection_rate ?? 0.8, [
-            { value: "0.60", hint: "60%" },
-            { value: "0.70", hint: "70%" },
-            { value: "0.80", hint: "80%" },
-            { value: "0.85", hint: "85%" },
-            { value: "0.90", hint: "90%" },
-            { value: "0.95", hint: "95%" },
-          ], { mono: true, type: "number" })}
-            </div>
-            <div class="field">
-              <label>Max False Alarm Rate Gate</label>
-              ${comboHtml("th-max-fa", th.max_false_alarm_rate ?? 0.05, [
-            { value: "0.01", hint: "1%" },
-            { value: "0.02", hint: "2%" },
-            { value: "0.05", hint: "5%" },
-            { value: "0.10", hint: "10%" },
-          ], { mono: true, type: "number" })}
-            </div>
-          </div>
-
-          <div class="grid grid-2">
-            <div class="field">
-              <label>Ingest Latency SLA (ms)</label>
-              ${comboHtml("th-lag", th.max_ingest_lag_ms ?? 300000, [
-            { value: "60000", hint: "1 min" },
-            { value: "120000", hint: "2 min" },
-            { value: "300000", hint: "5 min" },
-            { value: "600000", hint: "10 min" },
-          ], { mono: true, type: "number" })}
             </div>
             <div class="field">
               <label>Collector Timeout</label>
@@ -4261,15 +5143,47 @@ async function renderRules(root) {
             </div>
           </div>
 
+          <div class="grid grid-3">
+            <div class="field">
+              <label>Min Detection Rate Gate</label>
+              ${comboHtml("th-min-det", th.min_detection_rate ?? 0.8, [
+            { value: "0.60", hint: "60%" },
+            { value: "0.70", hint: "70%" },
+            { value: "0.80", hint: "80%" },
+            { value: "0.85", hint: "85%" },
+            { value: "0.90", hint: "90%" },
+            { value: "0.95", hint: "95%" },
+          ], { type: "number" })}
+            </div>
+            <div class="field">
+              <label>Max False Alarm Rate Gate</label>
+              ${comboHtml("th-max-fa", th.max_false_alarm_rate ?? 0.05, [
+            { value: "0.01", hint: "1%" },
+            { value: "0.02", hint: "2%" },
+            { value: "0.05", hint: "5%" },
+            { value: "0.10", hint: "10%" },
+          ], { type: "number" })}
+            </div>
+            <div class="field">
+              <label>Ingest Latency SLA (ms)</label>
+              ${comboHtml("th-lag", th.max_ingest_lag_ms ?? 300000, [
+            { value: "60000", hint: "1 min" },
+            { value: "120000", hint: "2 min" },
+            { value: "300000", hint: "5 min" },
+            { value: "600000", hint: "10 min" },
+          ], { type: "number" })}
+            </div>
+          </div>
+
           <div class="field">
             <label>Allowed Regions</label>
             <div class="check-group">
-              ${presetRegions.map((r) => `<label class="check-pill"><input type="checkbox" class="th-reg" value="${r}" ${currentRegions.includes(r) ? "checked" : ""} /> <span class="mono">${r}</span></label>`).join("")}
+              ${presetRegions.map((r) => `<label class="check-pill"><input type="checkbox" class="th-reg" value="${r}" ${currentRegions.includes(r) ? "checked" : ""} /> <span>${r}</span></label>`).join("")}
             </div>
           </div>
           <div class="field">
             <label>Additional Regions (comma-separated, optional)</label>
-            <input class="mono" id="th-extra-regions" value="${esc(extraRegions)}" placeholder="e.g. me-south-1" />
+            <input id="th-extra-regions" value="${esc(extraRegions)}" />
           </div>
 
           <div class="row-flex">
@@ -4346,43 +5260,167 @@ async function renderRules(root) {
       };
     }
 
+    const openRuleTesterDrawer = (r) => {
+      const cp = (r.cloud_provider || "aws").toLowerCase();
+      const sampleEvt = cp === "gcp"
+        ? {
+            cloudProvider: "gcp",
+            eventSource: "secretmanager.googleapis.com",
+            eventName: "google.cloud.secretmanager.v1.SecretManagerService.AccessSecretVersion",
+            userAgent: "curl/8.4.0",
+            protoPayload: {
+              serviceName: "secretmanager.googleapis.com",
+              methodName: "google.cloud.secretmanager.v1.SecretManagerService.AccessSecretVersion",
+              authenticationInfo: { principalEmail: "tester@project.iam.gserviceaccount.com" },
+              requestMetadata: { callerSuppliedUserAgent: "curl/8.4.0", callerIp: "203.0.113.10" },
+              status: {},
+            },
+          }
+        : cp === "azure"
+          ? {
+              cloudProvider: "azure",
+              eventSource: "Microsoft.KeyVault",
+              eventName: "SecretGet",
+              operationName: { value: "SecretGet" },
+              caller: "tester@contoso.onmicrosoft.com",
+            }
+          : {
+              cloudProvider: "aws",
+              eventSource: "s3.amazonaws.com",
+              eventName: "GetObject",
+              awsRegion: "eu-west-1",
+              userAgent: "curl/8.4.0",
+              requestParameters: { bucketName: "is-lab-crown-jewels" },
+            };
+      const bodyHtml = `
+        <div class="form-grid">
+          <div class="card" style="padding:12px">
+            <div class="space-between" style="margin-bottom:8px">
+              <strong>1. Test Rule Against Captured Logs (SQLite DB)</strong>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-test-rule-db">Run Against DB Events</button>
+            </div>
+            <div id="rule-test-db-out" class="small-text muted-text">Evaluates this rule across stored AWS/GCP/Azure events to verify real hits and misses.</div>
+          </div>
+
+          <div class="card" style="padding:12px">
+            <div class="space-between" style="margin-bottom:8px">
+              <strong>2. Dry-Run Custom Event JSON Playground</strong>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-test-rule-event">Evaluate Event JSON</button>
+            </div>
+            <textarea class="code-editor" id="rule-test-event-json" rows="7">${esc(JSON.stringify(sampleEvt, null, 2))}</textarea>
+            <div id="rule-test-event-out" style="margin-top:8px"></div>
+          </div>
+
+          <div class="card" style="padding:12px">
+            <div class="row-flex" style="margin-bottom:8px">
+              <select id="siem-target" style="max-width:220px">
+                <option value="gcp_logging" ${cp === "gcp" ? "selected" : ""}>GCP Cloud Logging Filter</option>
+                <option value="gcp_secops">Google SecOps (YARA-L 2.0)</option>
+                <option value="azure_sentinel" ${cp === "azure" ? "selected" : ""}>Microsoft Sentinel (KQL)</option>
+                <option value="aws_cloudwatch" ${cp === "aws" ? "selected" : ""}>AWS CloudWatch Insights</option>
+              </select>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-export-siem">Export SIEM Query</button>
+            </div>
+            <pre class="terminal" id="siem-export-out" style="margin:0;display:none"></pre>
+          </div>
+
+          <details class="fold" open>
+            <summary>Rule YAML (${esc(r.ruleset_version)} · ${esc(r.native_id)})</summary>
+            <pre class="terminal" style="margin:0">${esc(r.body)}</pre>
+          </details>
+        </div>
+      `;
+      openDrawer("SIGMA RULE & TESTER", r.title || r.native_id, bodyHtml);
+
+      document.getElementById("btn-test-rule-db").onclick = async (evBtn) => {
+        evBtn.target.disabled = true;
+        const outEl = document.getElementById("rule-test-db-out");
+        outEl.innerHTML = `<span class="small-text">Evaluating against SQLite events...</span>`;
+        try {
+          const resTest = await api("/api/rules/test", {
+            method: "POST",
+            body: JSON.stringify({ rule_id: r.rule_id, limit: 250 }),
+          });
+          const hitPct = pct(resTest.match_rate);
+          const hitsHtml = (resTest.matched_events || [])
+            .slice(0, 8)
+            .map((m) => `<tr><td class="mono small-text">${esc(m.event_name)}</td><td class="mono small-text">${esc(m.principal)}</td><td class="mono small-text">${esc(m.user_agent)}</td></tr>`)
+            .join("");
+          const missHtml = (resTest.missed_events || [])
+            .slice(0, 6)
+            .map((m) => `<tr><td class="mono small-text">${esc(m.event_name)}</td><td class="mono small-text">${esc(m.principal)}</td><td class="mono small-text">${esc(m.user_agent)}</td></tr>`)
+            .join("");
+          outEl.innerHTML = `
+            <div class="row-flex" style="margin-bottom:8px">
+              <span class="badge ok">Matched: ${resTest.matched_count}</span>
+              <span class="badge warn">Missed (${esc(cp.toUpperCase())}): ${resTest.missed_count}</span>
+              <span class="badge info">Rate: ${hitPct} (${resTest.events_scanned} scanned)</span>
+            </div>
+            ${hitsHtml ? `<div class="small-text" style="font-weight:600;margin-bottom:4px">Matched Events:</div><div class="table-wrap" style="max-height:140px;overflow:auto;margin-bottom:8px"><table><thead><tr><th>Event</th><th>Principal</th><th>User-Agent</th></tr></thead><tbody>${hitsHtml}</tbody></table></div>` : `<div class="small-text muted-text" style="margin-bottom:6px">No matching ${esc(cp.toUpperCase())} events in DB yet — pull live audit logs or run a campaign first, or test using Playground below.</div>`}
+            ${missHtml ? `<details class="fold"><summary>Sample Non-Matching ${esc(cp.toUpperCase())} Events (${resTest.missed_events.length})</summary><div class="table-wrap" style="max-height:130px;overflow:auto"><table><thead><tr><th>Event</th><th>Principal</th><th>User-Agent</th></tr></thead><tbody>${missHtml}</tbody></table></div></details>` : ""}
+          `;
+        } catch (err) {
+          outEl.innerHTML = `<div class="notice err">${esc(err.message)}</div>`;
+        } finally {
+          evBtn.target.disabled = false;
+        }
+      };
+
+      document.getElementById("btn-test-rule-event").onclick = async () => {
+        const resBox = document.getElementById("rule-test-event-out");
+        try {
+          const parsedEvt = JSON.parse(document.getElementById("rule-test-event-json").value);
+          const evalRes = await api("/api/rules/test", {
+            method: "POST",
+            body: JSON.stringify({ rule_id: r.rule_id, event_json: parsedEvt }),
+          });
+          resBox.innerHTML = `
+            <div class="notice ${evalRes.matched ? "ok" : "warn"}" style="margin:0">
+              <strong>${evalRes.matched ? "MATCH — Rule Fires!" : "MISS — Rule Did Not Fire"}</strong>
+              (cloud match: ${evalRes.cloud_match})
+              <pre class="terminal" style="margin-top:6px;max-height:140px">${esc(JSON.stringify(evalRes.observed_fields, null, 2))}</pre>
+            </div>`;
+        } catch (err) {
+          resBox.innerHTML = `<div class="notice err" style="margin:0">${esc(err.message)}</div>`;
+        }
+      };
+
+      const expBtn = document.getElementById("btn-export-siem");
+      if (expBtn) {
+        expBtn.onclick = async () => {
+          try {
+            const target = document.getElementById("siem-target").value;
+            const out = await api("/api/siem/export", {
+              method: "POST",
+              body: JSON.stringify({ rule_id: r.rule_id, ruleset_version: r.ruleset_version, target }),
+            });
+            const el = document.getElementById("siem-export-out");
+            const warnTxt = (out.warnings || []).length ? `\n\n// Warnings:\n// ${(out.warnings || []).join("\n// ")}` : "";
+            el.textContent = (out.query || `// Unsupported: ${(out.unsupported_conditions || []).join(", ")}`) + warnTxt;
+            el.style.display = "block";
+          } catch (err) {
+            toast(err.message, "err");
+          }
+        };
+      }
+    };
+
+    root.querySelectorAll("[data-test-rule]").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const r = allRules.find((x) => x.rule_id === btn.dataset.testRule);
+        if (r) {
+          openRuleTesterDrawer(r);
+          document.getElementById("btn-test-rule-db")?.click();
+        }
+      };
+    });
+
     root.querySelectorAll("[data-inspect-rule]").forEach((tr) => {
       tr.onclick = (e) => {
-        if (e.target.closest("[data-del-rule]")) return;
+        if (e.target.closest("[data-del-rule]") || e.target.closest("[data-test-rule]")) return;
         const r = allRules.find((x) => x.rule_id === tr.dataset.inspectRule);
-        if (!r) return;
-        const bodyHtml = `
-          <div class="row-flex" style="margin-bottom:10px">
-            <select id="siem-target" style="max-width:220px">
-              <option value="aws_cloudwatch">AWS CloudWatch Insights</option>
-              <option value="gcp_logging">GCP Cloud Logging Filter</option>
-              <option value="gcp_secops">Google SecOps (YARA-L 2.0)</option>
-              <option value="azure_sentinel">Microsoft Sentinel (KQL)</option>
-            </select>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-export-siem">Export SIEM Query</button>
-          </div>
-          <pre class="terminal" id="siem-export-out" style="margin-bottom:12px;display:none"></pre>
-          <pre class="terminal">${esc(r.body)}</pre>
-        `;
-        openDrawer("SIGMA RULE", r.title || r.native_id, bodyHtml);
-        const expBtn = document.getElementById("btn-export-siem");
-        if (expBtn) {
-          expBtn.onclick = async () => {
-            try {
-              const target = document.getElementById("siem-target").value;
-              const out = await api("/api/siem/export", {
-                method: "POST",
-                body: JSON.stringify({ rule_id: r.rule_id, ruleset_version: r.ruleset_version, target }),
-              });
-              const el = document.getElementById("siem-export-out");
-              const warnTxt = (out.warnings || []).length ? `\n\n// Warnings:\n// ${(out.warnings || []).join("\n// ")}` : "";
-              el.textContent = (out.query || `// Unsupported: ${(out.unsupported_conditions || []).join(", ")}`) + warnTxt;
-              el.style.display = "block";
-            } catch (err) {
-              toast(err.message, "err");
-            }
-          };
-        }
+        if (r) openRuleTesterDrawer(r);
       };
     });
 
@@ -4429,11 +5467,11 @@ async function renderRules(root) {
                 <div class="small-text"><strong>Dynamic pairing:</strong> ${esc((prev.recommended_dynamic || {}).suggestion || "")}</div>
                 <div class="field">
                   <label>Target Filename (saved into enhanced-v1)</label>
-                  <input class="mono" id="enh-fname" value="${esc(prev.filename)}" />
+                  <input id="enh-fname" value="${esc(prev.filename)}" />
                 </div>
                 <div class="field">
                   <label>Enhanced Sigma YAML (editable)</label>
-                  <textarea class="mono" id="enh-yaml" rows="13">${esc(prev.enhanced_yaml)}</textarea>
+                  <textarea class="code-editor" id="enh-yaml" rows="13">${esc(prev.enhanced_yaml)}</textarea>
                 </div>
                 <details class="fold">
                   <summary>Original Weak Rule (${esc(prev.source_title)})</summary>
@@ -4591,11 +5629,12 @@ async function renderLogs(root) {
     .map(
       (ev, idx) => `
       <tr class="clickable" data-ev-idx="${idx}">
-        <td class="mono small-text">${esc(ev.event_time)}</td>
-        <td class="mono"><span class="badge">${esc((ev.cloud_provider || "aws").toUpperCase())}</span> <strong>${esc(ev.event_name)}</strong></td>
-        <td class="mono small-text">${esc(ev.event_source)}</td>
-        <td class="mono small-text">${esc(ev.source_ip || "-")}</td>
-        <td class="mono small-text">${esc(ev.user_identity_type || "-")}</td>
+        <td class="mono small-text">${esc((ev.event_time || "").replace("T", " ").replace("Z", ""))}</td>
+        <td class="mono"><span class="badge">${esc((ev.cloud_provider || "aws").toUpperCase())}</span> <strong>${esc(ev.event_name)}</strong><div class="small-text muted-text">${esc(ev.event_source || "-")}</div></td>
+        <td class="mono small-text">${esc(ev.principal || ev.user_identity_arn || "-")}</td>
+        <td class="mono small-text">${esc(ev.resource || "-")}</td>
+        <td class="mono small-text">${esc(ev.source_ip || "-")}<div class="small-text muted-text" style="max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(ev.user_agent || "")}">${esc(ev.user_agent || "-")}</div></td>
+        <td><span class="badge ${ev.outcome === "denied" || ev.outcome === "error" ? "err" : "ok"}">${esc(ev.error_code ? `err:${ev.error_code}` : (ev.outcome || "ok"))}</span></td>
         <td>${ev.matched_rules ? `<span class="badge err">${esc(ev.matched_rules)}</span>` : `<span class="badge">none</span>`}</td>
       </tr>
     `
@@ -4663,6 +5702,7 @@ async function renderLogs(root) {
             </div>
             <label class="check-pill"><input type="checkbox" id="log-alerts-only" ${STATE.logsAlertsOnly ? "checked" : ""} /> Alerts only</label>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-filter-logs">Apply</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-logs-outcome-rep">Outcome Report</button>
           </div>
         `
       : ""
@@ -4708,16 +5748,16 @@ async function renderLogs(root) {
             </div>
           </div>
         </details>
-        <div class="table-wrap" style="max-height:520px;overflow:auto">
+        <div class="table-wrap table-wrap-full">
           <table>
-            <thead><tr><th>Time</th><th>Event</th><th>Source</th><th>IP</th><th>Identity</th><th>Alerts</th></tr></thead>
-            <tbody>${eventsRows || `<tr><td colspan="6" class="muted-text">No events captured.</td></tr>`}</tbody>
+            <thead><tr><th>Time (UTC)</th><th>Cloud &amp; Operation</th><th>Principal (Who)</th><th>Target Resource</th><th>Source IP &amp; Tool</th><th>Status</th><th>Matched Rules</th></tr></thead>
+            <tbody>${eventsRows || `<tr><td colspan="7" class="muted-text">No events captured. Pull Live Cloud Logs above or launch a campaign.</td></tr>`}</tbody>
           </table>
         </div>
       `
       : STATE.logsTab === "trials"
         ? `
-        <div class="table-wrap" style="max-height:520px;overflow:auto">
+        <div class="table-wrap table-wrap-full">
           <table>
             <thead><tr><th>Trial ID</th><th>Technique</th><th>Set</th><th>Attack</th><th>Diff</th><th>Errors</th></tr></thead>
             <tbody>${trialRows || `<tr><td colspan="6" class="muted-text">No trials recorded.</td></tr>`}</tbody>
@@ -4725,7 +5765,7 @@ async function renderLogs(root) {
         </div>
       `
         : `
-        <div class="table-wrap" style="max-height:520px;overflow:auto">
+        <div class="table-wrap table-wrap-full">
           <table>
             <thead><tr><th>Job ID</th><th>Type</th><th>Title</th><th>Status</th><th>Started</th><th>Output</th></tr></thead>
             <tbody>${jobRows || `<tr><td colspan="6" class="muted-text">No background jobs yet.</td></tr>`}</tbody>
@@ -4755,6 +5795,15 @@ async function renderLogs(root) {
     document.getElementById("log-run").onchange = applyFilter;
     document.getElementById("log-alerts-only").onchange = applyFilter;
     document.getElementById("btn-filter-logs").onclick = applyFilter;
+    const logsRepBtn = document.getElementById("btn-logs-outcome-rep");
+    if (logsRepBtn) {
+      logsRepBtn.onclick = () => openOutcomeReportDrawer({
+        runId: STATE.logsRunId || "",
+        ruleset: STATE.selectedRuleset || "baseline-v1",
+        improved: "improved-v1",
+        cloudProvider: STATE.logsCloud || "all",
+      });
+    }
     document.getElementById("log-search").onkeydown = (e) => {
       if (e.key === "Enter") applyFilter();
     };
@@ -4803,7 +5852,32 @@ async function renderLogs(root) {
   root.querySelectorAll("[data-ev-idx]").forEach((tr) => {
     tr.onclick = () => {
       const ev = d.events[Number(tr.dataset.evIdx)];
-      if (ev) openDrawer("EVENT", ev.event_name, `<pre class="terminal">${esc(JSON.stringify(ev, null, 2))}</pre>`);
+      if (!ev) return;
+      openDrawer(
+        "EVENT DETAILS",
+        `${(ev.cloud_provider || "aws").toUpperCase()} · ${ev.event_name}`,
+        `
+        <div class="form-grid">
+          <div class="table-wrap">
+            <table><tbody>
+              <tr><th>Time</th><td class="mono">${esc(ev.event_time)}</td></tr>
+              <tr><th>Service / Source</th><td class="mono">${esc(ev.event_source || "-")} (${esc(ev.source_type || "-")})</td></tr>
+              <tr><th>Principal (Who)</th><td class="mono">${esc(ev.principal || ev.user_identity_arn || "-")} (${esc(ev.user_identity_type || "-")})</td></tr>
+              <tr><th>Target Resource</th><td class="mono">${esc(ev.resource || "-")}</td></tr>
+              <tr><th>Account / Project / Sub</th><td class="mono">${esc(ev.account_scope || "-")} · region ${esc(ev.aws_region || "-")}</td></tr>
+              <tr><th>Source IP</th><td class="mono">${esc(ev.source_ip || "-")}</td></tr>
+              <tr><th>User-Agent / Tool</th><td class="mono small-text">${esc(ev.user_agent || "-")}</td></tr>
+              <tr><th>Outcome / Error</th><td class="mono">${esc(ev.outcome || "success")} ${ev.error_code ? `(${esc(ev.error_code)})` : ""}</td></tr>
+              <tr><th>Matched Rules</th><td>${ev.matched_rules ? `<span class="badge err">${esc(ev.matched_rules)}</span>` : `<span class="badge">none</span>`}</td></tr>
+              <tr><th>Trial ID</th><td class="mono">${esc(ev.trial_id || "SIEM Pull / External")}</td></tr>
+            </tbody></table>
+          </div>
+          <div class="field">
+            <label>Normalized &amp; Raw Cloud Audit Payload</label>
+            <pre class="terminal" style="max-height:55vh">${esc(JSON.stringify(ev.raw_json || ev, null, 2))}</pre>
+          </div>
+        </div>`
+      );
     };
   });
 
@@ -4842,46 +5916,88 @@ function renderCli(root) {
     { value: "analyse report", hint: "Summary report" },
   ];
 
+  let histIdx = -1;
   root.innerHTML = `
-    <div class="card">
-      <div class="card-header"><h3 class="card-title">CLI Console</h3></div>
-
-      <div class="row-flex" style="margin-bottom:12px">
-        <div style="flex:1;min-width:260px">
-          ${comboHtml("cli-input", "", presets, { mono: true, placeholder: "Choose a command or type e.g. attacks list" })}
+    <div class="console-shell">
+      <div class="card" style="padding:10px 14px">
+        <div class="space-between">
+          <div class="row-flex" style="flex:1">
+            <strong style="white-space:nowrap">Quick Commands:</strong>
+            <select id="cli-preset" style="max-width:440px">
+              <option value="">Insert preset command...</option>
+              ${presets.map((p) => `<option value="${esc(p.value)}">${esc(p.value)} — ${esc(p.hint)}</option>`).join("")}
+            </select>
+          </div>
+          <div class="row-flex">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-cli-clear">Clear Output</button>
+          </div>
         </div>
-        <button type="button" class="btn btn-primary" id="btn-cli-run">Run</button>
-        <button type="button" class="btn btn-secondary" id="btn-cli-clear">Clear</button>
       </div>
 
-      <div class="terminal" id="cli-term" style="min-height:420px">${STATE.cliOutputs.length ? STATE.cliOutputs.map(esc).join("\n\n") : "Select a command from the dropdown or type any identity-shield subcommand."
-    }</div>
+      <div class="terminal console-transcript" id="cli-term">${STATE.cliOutputs.length ? STATE.cliOutputs.map(esc).join("\n\n------------------------------------------------------------\n\n") : "Identity Shield Interactive CLI Terminal\nType any subcommand at the prompt below (e.g. 'attacks list --cloud gcp', 'logs pull --cloud gcp --hours 24', 'lab doctor', 'dynamic loop --mode both') and press Enter."}</div>
+
+      <div class="console-prompt">
+        <span class="console-prompt-prefix">identity-shield $</span>
+        <input id="cli-input" type="text" placeholder="Type command and press Enter (Up/Down for history)..." autocomplete="off" />
+        <button type="button" class="btn btn-primary btn-sm" id="btn-cli-run">Run</button>
+      </div>
     </div>
   `;
 
   const execCmd = async (cmdText) => {
-    if (!cmdText.trim()) return;
-    STATE.cliHistory.unshift(cmdText);
+    const clean = cmdText.trim();
+    if (!clean) return;
+    STATE.cliHistory.unshift(clean);
+    histIdx = -1;
+    const inp = document.getElementById("cli-input");
+    if (inp) inp.value = "";
     const term = document.getElementById("cli-term");
-    term.textContent = `Running: ${cmdText}...`;
+    term.textContent = `Running: ${clean}...\n\n` + (STATE.cliOutputs.join("\n\n------------------------------------------------------------\n\n"));
     try {
-      const res = await api("/api/cli/exec", { method: "POST", body: JSON.stringify({ command: cmdText }) });
+      const res = await api("/api/cli/exec", { method: "POST", body: JSON.stringify({ command: clean }) });
       const block = `$ ${res.command}  [exit=${res.returncode}, ${res.duration_s}s]\n${res.stdout || ""}${res.stderr ? "\n[STDERR]\n" + res.stderr : ""}`;
       STATE.cliOutputs.unshift(block.trim());
       term.textContent = STATE.cliOutputs.join("\n\n------------------------------------------------------------\n\n");
+      term.scrollTop = 0;
       await refreshGlobalState();
     } catch (e) {
       toast(e.message, "err");
     }
   };
 
+  document.getElementById("cli-preset").onchange = (e) => {
+    if (!e.target.value) return;
+    const inp = document.getElementById("cli-input");
+    if (inp) {
+      inp.value = e.target.value;
+      inp.focus();
+    }
+    e.target.value = "";
+  };
   document.getElementById("btn-cli-run").onclick = () => execCmd(document.getElementById("cli-input").value);
   document.getElementById("cli-input").onkeydown = (e) => {
-    if (e.key === "Enter") execCmd(e.target.value);
+    if (e.key === "Enter") {
+      execCmd(e.target.value);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (histIdx + 1 < STATE.cliHistory.length) {
+        histIdx += 1;
+        e.target.value = STATE.cliHistory[histIdx];
+      }
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (histIdx > 0) {
+        histIdx -= 1;
+        e.target.value = STATE.cliHistory[histIdx];
+      } else {
+        histIdx = -1;
+        e.target.value = "";
+      }
+    }
   };
   document.getElementById("btn-cli-clear").onclick = () => {
     STATE.cliOutputs = [];
-    document.getElementById("cli-term").textContent = "Cleared.";
+    document.getElementById("cli-term").textContent = "Cleared. Type a command below.";
   };
 }
 
@@ -4893,6 +6009,12 @@ function bindNavigationClicks(container) {
       navigate(el.dataset.goto);
     };
   });
+  container.querySelectorAll("[data-copy]").forEach((el) => {
+    el.onclick = () => {
+      if (navigator.clipboard) navigator.clipboard.writeText(el.dataset.copy || "");
+      toast("Copied");
+    };
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -4900,11 +6022,37 @@ function bindNavigationClicks(container) {
 /* ------------------------------------------------------------------ */
 
 document.addEventListener("DOMContentLoaded", async () => {
-  document.addEventListener("click", () => closeAllCombos());
+  tallOverview.addEventListener("change", updateTechniqueRows);
+  const sidebarToggle = document.getElementById("sidebar-toggle");
+  sidebarToggle.onclick = () => {
+    const expanded = sidebarToggle.getAttribute("aria-expanded") !== "true";
+    const label = expanded ? "Hide sidebar" : "Show sidebar";
+    sidebarToggle.setAttribute("aria-expanded", String(expanded));
+    sidebarToggle.setAttribute("aria-label", label);
+    sidebarToggle.title = label;
+  };
+  const menu = document.getElementById("menu-toggle");
+  menu.onclick = () => setNavigationOpen(menu.getAttribute("aria-expanded") !== "true");
+  document.querySelector(".nav-scrim").onclick = () => { setNavigationOpen(false); menu.focus(); };
+  window.matchMedia("(max-width: 820px)").addEventListener("change", () => setNavigationOpen(false));
+  document.addEventListener("click", e => {
+    closeAllCombos();
+    document.querySelectorAll(".status-menu[open], .overview-filters[open]").forEach(details => {
+      if (!details.contains(e.target)) details.open = false;
+    });
+  });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       closeAllCombos();
       closeDrawer();
+      if (menu.getAttribute("aria-expanded") === "true") {
+        setNavigationOpen(false);
+        menu.focus();
+      }
+      document.querySelectorAll(".status-menu[open], .overview-filters[open]").forEach(details => {
+        if (details.contains(document.activeElement)) details.querySelector("summary").focus();
+        details.open = false;
+      });
     }
   });
 
@@ -4936,6 +6084,5 @@ document.addEventListener("DOMContentLoaded", async () => {
     toast("Database reset");
   };
 
-  await refreshGlobalState();
   await renderCurrentView();
 });

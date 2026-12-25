@@ -13,7 +13,7 @@ import io
 import json
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Mapping
 
 from identity_shield.detect.parser import extract_events, normalize
@@ -297,3 +297,181 @@ class LocalCollector:
         inserted = insert_events(conn, events, trial_id=trial_id, only_between=(start, end))
         seen = tuple(sorted({str(event.get("eventName") or "") for event in events}))
         return CollectionResult(inserted, seen, (), False, 0)
+
+
+def _skew_window(start: str, end: str, *, back_s: int = 10, fwd_s: int = 15) -> tuple[str, str]:
+    s_dt = _parse_iso(start) - timedelta(seconds=back_s)
+    e_dt = _parse_iso(end) + timedelta(seconds=fwd_s)
+    return s_dt.strftime(ISO), e_dt.strftime(ISO)
+
+
+class GcpAuditCollector:
+    """Collect real GCP Cloud Audit Log entries emitted during a live GCP trial."""
+
+    def __init__(
+        self,
+        *,
+        access_token: str,
+        project_id: str,
+        organization_id: str = "",
+        scope: str = "single_project",
+        http_fn=None,
+    ) -> None:
+        self.access_token = access_token
+        self.project_id = project_id
+        self.organization_id = organization_id
+        self.scope = scope
+        self.http_fn = http_fn
+
+    def collect(
+        self,
+        conn,
+        *,
+        trial_id: str,
+        start: str,
+        end: str,
+        expected_event_names: Iterable[str] = (),
+        timeout: int = 18,
+        poll_seconds: int = 3,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> CollectionResult:
+        from identity_shield.clouds import connect as cloud_connect
+
+        expected = tuple(dict.fromkeys(str(name) for name in expected_event_names if name))
+        seen: set[str] = set()
+        inserted = 0
+        messages = 0
+        w_start, w_end = _skew_window(start, end)
+        deadline = time.monotonic() + max(0, int(timeout))
+
+        while True:
+            messages += 1
+            try:
+                entries = cloud_connect.pull_gcp_audit_logs(
+                    access_token=self.access_token,
+                    project_id=self.project_id,
+                    organization_id=self.organization_id,
+                    scope=self.scope,
+                    hours=1,
+                    limit=60,
+                    http_fn=self.http_fn,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return CollectionResult(
+                    inserted,
+                    tuple(sorted(seen)),
+                    tuple(n for n in expected if n not in seen),
+                    True,
+                    messages,
+                    f"{type(exc).__name__}: {exc}",
+                )
+
+            tagged: list[dict[str, Any]] = []
+            for entry in entries:
+                copy_ev = dict(entry)
+                copy_ev["cloudProvider"] = "gcp"
+                tagged.append(copy_ev)
+                method = str(((entry.get("protoPayload") or {}).get("methodName")) or "")
+                for exp in expected:
+                    if exp == method or exp.split(".")[-1] in method:
+                        seen.add(exp)
+
+            if tagged:
+                inserted += insert_events(conn, tagged, trial_id=trial_id, only_between=(w_start, w_end))
+
+            missing = tuple(name for name in expected if name not in seen)
+            if (expected and seen) or time.monotonic() >= deadline:
+                return CollectionResult(
+                    inserted,
+                    tuple(sorted(seen)),
+                    missing if not seen else (),
+                    not bool(seen) and bool(expected),
+                    messages,
+                )
+            sleep(poll_seconds)
+            w_end = (_parse_iso(datetime.now(timezone.utc)) + timedelta(seconds=15)).strftime(ISO)
+
+
+class AzureAuditCollector:
+    """Collect real Azure Activity / Entra Audit logs emitted during a live Azure trial."""
+
+    def __init__(
+        self,
+        *,
+        arm_token: str,
+        graph_token: str = "",
+        subscription_id: str = "",
+        http_fn=None,
+    ) -> None:
+        self.arm_token = arm_token
+        self.graph_token = graph_token
+        self.subscription_id = subscription_id
+        self.http_fn = http_fn
+
+    def collect(
+        self,
+        conn,
+        *,
+        trial_id: str,
+        start: str,
+        end: str,
+        expected_event_names: Iterable[str] = (),
+        timeout: int = 12,
+        poll_seconds: int = 4,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> CollectionResult:
+        from identity_shield.clouds import connect as cloud_connect
+
+        expected = tuple(dict.fromkeys(str(name) for name in expected_event_names if name))
+        seen: set[str] = set()
+        inserted = 0
+        messages = 0
+        w_start, w_end = _skew_window(start, end)
+        deadline = time.monotonic() + max(0, int(timeout))
+
+        while True:
+            messages += 1
+            try:
+                entries = cloud_connect.pull_azure_siem_logs(
+                    arm_token=self.arm_token,
+                    graph_token=self.graph_token,
+                    subscription_id=self.subscription_id,
+                    hours=1,
+                    limit=50,
+                    http_fn=self.http_fn,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return CollectionResult(
+                    inserted,
+                    tuple(sorted(seen)),
+                    tuple(n for n in expected if n not in seen),
+                    True,
+                    messages,
+                    f"{type(exc).__name__}: {exc}",
+                )
+
+            tagged: list[dict[str, Any]] = []
+            for entry in entries:
+                copy_ev = dict(entry)
+                copy_ev["cloudProvider"] = "azure"
+                tagged.append(copy_ev)
+                op = entry.get("operationName")
+                op_name = str(op.get("value") if isinstance(op, Mapping) else (op or entry.get("activityDisplayName") or ""))
+                for exp in expected:
+                    if exp in op_name:
+                        seen.add(exp)
+
+            if tagged:
+                inserted += insert_events(conn, tagged, trial_id=trial_id, only_between=(w_start, w_end))
+
+            missing = tuple(name for name in expected if name not in seen)
+            if (expected and seen) or time.monotonic() >= deadline:
+                return CollectionResult(
+                    inserted,
+                    tuple(sorted(seen)),
+                    missing if not seen else (),
+                    not bool(seen) and bool(expected),
+                    messages,
+                )
+            sleep(poll_seconds)
+            w_end = (_parse_iso(datetime.now(timezone.utc)) + timedelta(seconds=15)).strftime(ISO)

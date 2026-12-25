@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -701,10 +702,20 @@ def list_attacks_overview(
     disabled_set = {t.upper() for t in overrides.get("disabled_techniques") or []}
     statuses = settings.RUNTIME_SESSION.all_statuses()
 
+    gcp_st = statuses.get("gcp") or {}
+    az_st = statuses.get("azure") or {}
+    aws_st = statuses.get("aws") or {}
+    gcp_desc = settings.get_gcp_connection_descriptor()
+    az_desc = settings.get_azure_connection_descriptor()
     lab_cfg = {
         **bound.to_dict(),
         "enable_data_events": thresholds.enable_data_events,
         "enable_instance": thresholds.enable_instance,
+        "aws_connected": bool(aws_st.get("connected")),
+        "gcp_connected": bool(gcp_st.get("connected")),
+        "gcp_read_only_mode": bool(gcp_desc.read_only_mode) if gcp_st.get("connected") else False,
+        "azure_connected": bool(az_st.get("connected")),
+        "azure_read_only_mode": bool(az_desc.read_only_mode) if az_st.get("connected") else False,
     }
 
     conn = connect(path)
@@ -731,25 +742,9 @@ def list_attacks_overview(
     for tech in full_catalogue.techniques:
         enabled = tech.technique_id.upper() not in disabled_set
         cp = str(tech.cloud_provider or "aws").strip().lower()
-        if cp == "aws":
-            cap_live = check_technique_capability(
-                tech.technique_id, lab_cfg, synthetic=False, technique=tech
-            ).to_dict()
-        else:
-            mc_conn = bool((statuses.get(cp) or {}).get("connected"))
-            svcs = [str(c.get("service") or "") for c in tech.api_calls if c.get("service")]
-            cap_live = {
-                "technique_id": tech.technique_id,
-                "available": mc_conn,
-                "reason": (
-                    f"{cp.upper()} session connected — ready for synthetic rehearsal, live SIEM pull & closed-loop testing."
-                    if mc_conn
-                    else f"Synthetic rehearsal & closed-loop testing ready; connect {cp.upper()} in Connections for live SIEM & census integration."
-                ),
-                "required_services": svcs,
-                "telemetry_dependency": "gcp_audit_logs" if cp == "gcp" else "azure_activity_and_entra",
-                "limitations": "Multi-cloud execution runs via Synthetic Rehearsal, Live SIEM pull, and Closed-Loop Proxy.",
-            }
+        cap_live = check_technique_capability(
+            tech.technique_id, lab_cfg, synthetic=False, technique=tech
+        ).to_dict()
         items.append(
             {
                 "technique_id": tech.technique_id,
@@ -1095,6 +1090,217 @@ def replay_rules(ruleset_version: str | None = None, *, db_path: Path | None = N
     return results
 
 
+def _describe_rule_fields(rule: Any, event_doc: Mapping[str, Any]) -> dict[str, Any]:
+    from identity_shield.detect.rules import get_field
+
+    observed: dict[str, Any] = {}
+    for field_path in sorted(getattr(rule, "fields", ()) or ()):
+        val = get_field(event_doc, field_path)
+        observed[field_path] = val
+    return observed
+
+
+def test_sigma_rule_service(payload: Mapping[str, Any], *, db_path: Path | None = None) -> dict[str, Any]:
+    """Evaluate a Sigma rule (by rule_id or custom YAML) against stored SQLite events or a custom event JSON."""
+    from identity_shield.detect.rules import RuleError, load_sigma_text
+
+    rule_id = str(payload.get("rule_id") or "").strip()
+    custom_yaml = str(payload.get("yaml") or "").strip()
+    event_json = payload.get("event_json")
+    limit = max(1, min(500, int(payload.get("limit") or 150)))
+
+    path = ensure_database(db_path)
+    conn = connect(path)
+    try:
+        rule_row = None
+        if rule_id:
+            rule_row = conn.execute(
+                "SELECT rule_id, ruleset_version, native_id, title, level, technique_id, body FROM rule WHERE rule_id = ?",
+                (rule_id,),
+            ).fetchone()
+            if not rule_row and not custom_yaml:
+                raise KeyError(f"Rule {rule_id!r} not found")
+
+        yaml_text = custom_yaml or str(rule_row["body"] if rule_row else "")
+        if not yaml_text:
+            raise ValueError("Provide either rule_id or Sigma yaml text to test")
+        rule = load_sigma_text(yaml_text, path=rule_id or "interactive-rule-test")
+        rule_cloud = str(getattr(rule, "product", "") or "aws").strip().lower()
+        if rule_cloud not in {"aws", "gcp", "azure"}:
+            rule_cloud = _infer_rule_cloud({"body": yaml_text, "technique_id": rule.technique_id, "native_id": rule.native_id})
+
+        if isinstance(event_json, Mapping):
+            doc = dict(event_json)
+            ev_cloud = str(doc.get("cloudProvider") or rule_cloud or "aws").strip().lower()
+            if not rule.matches_cloud(ev_cloud):
+                matched = False
+                cloud_ok = False
+            else:
+                cloud_ok = True
+                try:
+                    matched = bool(rule.matches(doc))
+                except RuleError as exc:
+                    raise ValueError(f"Rule evaluation error: {exc}") from exc
+            return {
+                "mode": "single_event",
+                "rule_title": rule.title,
+                "cloud_provider": rule_cloud,
+                "cloud_match": cloud_ok,
+                "matched": matched,
+                "observed_fields": _describe_rule_fields(rule, doc),
+            }
+
+        ev_rows = conn.execute(
+            """
+            SELECT event_id, cloud_provider, event_time, event_source, event_name,
+                   user_agent, source_ip, user_identity_arn, raw
+            FROM event
+            ORDER BY CASE WHEN cloud_provider = ? THEN 0 ELSE 1 END, event_time DESC
+            LIMIT ?
+            """,
+            (rule_cloud, limit),
+        ).fetchall()
+
+        matched_events: list[dict[str, Any]] = []
+        missed_events: list[dict[str, Any]] = []
+        tested_same_cloud = 0
+        for row in ev_rows:
+            ev_cloud = str(row["cloud_provider"] or "aws").lower()
+            try:
+                doc = json.loads(row["raw"])
+            except Exception:
+                continue
+            same_cloud = ev_cloud == rule_cloud or rule_cloud == "all"
+            if same_cloud:
+                tested_same_cloud += 1
+            if not rule.matches_cloud(ev_cloud):
+                continue
+            try:
+                hit = bool(rule.matches(doc))
+            except RuleError:
+                hit = False
+            brief = {
+                "event_id": row["event_id"],
+                "cloud_provider": ev_cloud,
+                "event_time": row["event_time"],
+                "event_source": row["event_source"],
+                "event_name": row["event_name"],
+                "principal": row["user_identity_arn"] or "-",
+                "user_agent": row["user_agent"] or "-",
+                "observed_fields": _describe_rule_fields(rule, doc),
+            }
+            if hit:
+                if len(matched_events) < 25:
+                    matched_events.append(brief)
+            elif len(missed_events) < 15 and same_cloud:
+                missed_events.append(brief)
+
+        total_tested = tested_same_cloud or len(ev_rows)
+        return {
+            "mode": "db_events",
+            "rule_id": rule_id or rule.native_id,
+            "rule_title": rule.title,
+            "cloud_provider": rule_cloud,
+            "rule_fields": list(rule.fields),
+            "events_scanned": len(ev_rows),
+            "cloud_events_tested": tested_same_cloud,
+            "matched_count": len(matched_events),
+            "missed_count": len(missed_events),
+            "match_rate": round((len(matched_events) / total_tested) if total_tested else 0.0, 4),
+            "matched_events": matched_events,
+            "missed_events": missed_events,
+        }
+    finally:
+        conn.close()
+
+
+def seed_sandbox_canary_service(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Seed harmless test canary objects in connected cloud sandboxes (e.g. GCP GCS bucket)."""
+    cloud = str(payload.get("cloud_provider") or "gcp").strip().lower()
+    if cloud != "gcp":
+        raise ValueError(f"Canary seeding is implemented for GCP; received {cloud!r}")
+    if settings.get_gcp_connection_descriptor().read_only_mode:
+        raise RuntimeError(
+            "GCP Read-Only SIEM Mode blocks uploading canary test objects. Uncheck Read-Only SIEM Mode in Connections -> GCP on your test project."
+        )
+    st = settings.RUNTIME_SESSION.provider_status("gcp")
+    if not st.get("connected"):
+        raise RuntimeError("Connect GCP in Connections first before seeding a test object.")
+    mat = settings.RUNTIME_SESSION.get_provider_material("gcp") or {}
+    bound = settings.get_resources()
+    bucket = str(payload.get("bucket") or bound.gcp_bucket or "").strip()
+    obj_name = str(payload.get("object_name") or bound.gcp_object_key or "id-shield-canary.txt").strip() or "id-shield-canary.txt"
+    if obj_name == "finance/q4.csv":
+        obj_name = "id-shield-canary.txt"
+    out = cloud_connect.seed_gcp_canary_object(
+        access_token=str(mat.get("access_token") or ""),
+        bucket=bucket,
+        object_name=obj_name,
+    )
+    settings.update_resources({"gcp_bucket": bucket, "gcp_object_key": obj_name})
+    return out
+
+
+def run_live_smoke_test_service(payload: Mapping[str, Any], *, db_path: Path | None = None) -> dict[str, Any]:
+    """Trigger a safe live read in connected GCP sandbox, pull Cloud Audit Logs, and evaluate rules."""
+    cloud = str(payload.get("cloud_provider") or "gcp").strip().lower()
+    if cloud != "gcp":
+        raise ValueError(f"Live smoke test currently supports GCP; received {cloud!r}")
+    st = settings.RUNTIME_SESSION.provider_status("gcp")
+    if not st.get("connected"):
+        raise RuntimeError("Connect GCP first before running a live smoke test.")
+    mat = settings.RUNTIME_SESSION.get_provider_material("gcp") or {}
+    token = str(mat.get("access_token") or "")
+    bound = settings.get_resources()
+    desc = settings.get_gcp_connection_descriptor()
+    proj = bound.gcp_project_id or desc.project_id
+    if not proj:
+        raise ValueError("Bind or connect a GCP Project ID first.")
+
+    hdr = {"Authorization": f"Bearer {token}", "User-Agent": "IdentityShield-SmokeTest/1.0"}
+    actions_performed: list[dict[str, Any]] = []
+    # Safe read against bound secret or bucket or project metadata
+    st_p, _ = cloud_connect.https_json(
+        "GET",
+        f"https://cloudresourcemanager.googleapis.com/v1/projects/{urllib.parse.quote(proj)}",
+        hdr,
+        None,
+    )
+    actions_performed.append({"api": "cloudresourcemanager.projects.get", "status": st_p})
+    if bound.gcp_bucket:
+        st_b, _ = cloud_connect.https_json(
+            "GET",
+            f"https://storage.googleapis.com/storage/v1/b/{urllib.parse.quote(bound.gcp_bucket)}/o?maxResults=10",
+            hdr,
+            None,
+        )
+        actions_performed.append({"api": f"storage.objects.list({bound.gcp_bucket})", "status": st_b})
+    if bound.gcp_secret_name:
+        st_s, _ = cloud_connect.https_json(
+            "GET",
+            f"https://secretmanager.googleapis.com/v1/projects/{urllib.parse.quote(proj)}/secrets/{urllib.parse.quote(bound.gcp_secret_name)}/versions/latest:access",
+            hdr,
+            None,
+        )
+        actions_performed.append({"api": f"secretmanager.versions.access({bound.gcp_secret_name})", "status": st_s})
+
+    # Wait briefly for GCP Cloud Logging indexing then pull Audit Logs & evaluate rules
+    time.sleep(2)
+    pulled = pull_cloud_siem_logs_service(
+        {"cloud_provider": "gcp", "hours": 1, "limit": 80, "replay_rules": True},
+        db_path=db_path,
+    )
+    return {
+        "cloud_provider": "gcp",
+        "project_id": proj,
+        "actions_performed": actions_performed,
+        "logs_pulled": pulled.get("total_ingested", 0),
+        "alerts_summary": pulled.get("replay_stats") or {},
+        "dynamic_stats": pulled.get("dynamic_stats") or {},
+        "errors": pulled.get("errors") or [],
+    }
+
+
 # ---------------------------------------------------------------------------
 # Analytics & Searchable Telemetry / Execution Logs
 # ---------------------------------------------------------------------------
@@ -1119,16 +1325,22 @@ def get_analytics_payload(
         if ruleset not in available and available:
             ruleset = available[0]
 
-        summary = outcomes.summarise(conn, ruleset, run_id=run_id)
+        cloud_filter = str(cloud_provider or "").strip().lower()
+        cloud_arg = cloud_filter if cloud_filter in {"aws", "gcp", "azure"} else None
+        summary = outcomes.summarise(conn, ruleset, run_id=run_id, cloud_provider=cloud_arg)
         fa = outcomes.false_alarms(conn, ruleset, run_id=run_id)
         lat = outcomes.latency(conn, ruleset, run_id=run_id)
         cloud_ev_counts = {
             str(r["cloud_provider"]): int(r["cnt"])
             for r in conn.execute("SELECT cloud_provider, COUNT(*) AS cnt FROM event GROUP BY cloud_provider").fetchall()
         }
+        cloud_breakdown = {
+            cp: outcomes.summarise(conn, ruleset, run_id=run_id, cloud_provider=cp).get("overall", {})
+            for cp in ("aws", "gcp", "azure")
+        }
         compare_target = ruleset if (ruleset in available and ruleset != "baseline-v1") else "improved-v1"
         try:
-            paired = outcomes.paired(conn, "baseline-v1", compare_target, run_id=run_id)
+            paired = outcomes.paired(conn, "baseline-v1", compare_target, run_id=run_id, cloud_provider=cloud_arg)
         except Exception:
             paired = None
         try:
@@ -1199,15 +1411,16 @@ def get_analytics_payload(
         },
     }
 
-    cloud_filter = str(cloud_provider or "").strip().lower()
     if cloud_filter and cloud_filter not in {"", "all"}:
-        if cloud_filter in {"gcp", "azure"}:
-            trial_rows = [
-                tr
-                for tr in trial_rows
-                if (".GCP" in str(tr.get("technique_id") or "") and cloud_filter == "gcp")
-                or (".AZ" in str(tr.get("technique_id") or "") and cloud_filter == "azure")
-            ]
+        def _tr_cloud(tr: Mapping[str, Any]) -> str:
+            tid_u = str(tr.get("technique_id") or "").upper()
+            if ".GCP" in tid_u:
+                return "gcp"
+            if ".AZ" in tid_u:
+                return "azure"
+            return "aws"
+
+        trial_rows = [tr for tr in trial_rows if _tr_cloud(tr) == cloud_filter]
 
     return {
         "ruleset": ruleset,
@@ -1216,6 +1429,7 @@ def get_analytics_payload(
         "run_id": run_id,
         "cloud_provider": cloud_filter or "all",
         "cloud_event_counts": cloud_ev_counts,
+        "cloud_breakdown": cloud_breakdown,
         "summary": summary,
         "false_alarms": fa,
         "latency": lat,
@@ -1272,10 +1486,30 @@ def get_logs_view(
         for row in conn.execute(sql, tuple(params)).fetchall():
             item = dict(row)
             try:
-                item["raw_json"] = json.loads(item["raw"])
+                raw_obj = json.loads(item["raw"])
             except Exception:
-                item["raw_json"] = {}
+                raw_obj = {}
+            item["raw_json"] = raw_obj
             del item["raw"]
+            proto = raw_obj.get("protoPayload") if isinstance(raw_obj.get("protoPayload"), Mapping) else {}
+            req_params = raw_obj.get("requestParameters") if isinstance(raw_obj.get("requestParameters"), Mapping) else {}
+            item["principal"] = str(
+                item.get("user_identity_arn")
+                or (proto.get("authenticationInfo") or {}).get("principalEmail")
+                or (raw_obj.get("userIdentity") or {}).get("arn")
+                or raw_obj.get("caller")
+                or "-"
+            )
+            item["resource"] = str(
+                raw_obj.get("resource")
+                or proto.get("resourceName")
+                or raw_obj.get("resourceId")
+                or req_params.get("bucketName")
+                or req_params.get("userName")
+                or req_params.get("roleName")
+                or "-"
+            )
+            item["outcome"] = str(raw_obj.get("outcome") or ("error" if item.get("error_code") else "success"))
             events.append(item)
 
         trial_logs = [
@@ -1322,6 +1556,16 @@ class JobManager:
             "started_at": _utc_now(),
             "finished_at": None,
             "logs": [],
+            "progress": {
+                "completed": 0,
+                "total": 0,
+                "succeeded": 0,
+                "detected": 0,
+                "evaded": 0,
+                "failed": 0,
+                "detection_rate": 0.0,
+            },
+            "series": [],
             "result": None,
             "error": None,
         }
@@ -1335,7 +1579,36 @@ class JobManager:
             with self._lock:
                 record["logs"].append(msg)
                 for q in self._queues.get(job_id, []):
-                    q.put(msg)
+                    q.put({"line": msg})
+
+        def update_progress(
+            progress: Mapping[str, Any],
+            point: Mapping[str, Any] | None = None,
+            line: str | None = None,
+        ) -> None:
+            msg = None
+            if line:
+                stamp = datetime.now(timezone.utc).strftime("%H:%M:%S")
+                msg = f"[{stamp}] {line}"
+            prog_copy = dict(progress)
+            point_copy = dict(point) if point is not None else None
+            with self._lock:
+                record["progress"] = prog_copy
+                if point_copy is not None:
+                    record["series"].append(point_copy)
+                    if len(record["series"]) > 400:
+                        record["series"] = record["series"][-400:]
+                if msg:
+                    record["logs"].append(msg)
+                evt_payload: dict[str, Any] = {"progress": prog_copy}
+                if point_copy is not None:
+                    evt_payload["point"] = point_copy
+                if msg:
+                    evt_payload["line"] = msg
+                for q in self._queues.get(job_id, []):
+                    q.put(evt_payload)
+
+        log.update_progress = update_progress  # type: ignore[attr-defined]
 
         def runner() -> None:
             try:
@@ -1362,7 +1635,12 @@ class JobManager:
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
             rec = self._jobs.get(job_id)
-            return dict(rec) if rec else None
+            if not rec:
+                return None
+            out = dict(rec)
+            out["progress"] = dict(rec.get("progress") or {})
+            out["series"] = list(rec.get("series") or [])
+            return out
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -1375,28 +1653,33 @@ class JobManager:
                     "started_at": j["started_at"],
                     "finished_at": j["finished_at"],
                     "log_count": len(j["logs"]),
+                    "progress": dict(j.get("progress") or {}),
                     "error": j["error"],
                 }
                 for j in reversed(list(self._jobs.values()))
             ][:30]
 
     def stream_logs(self, job_id: str) -> Iterator[str]:
-        q: queue.Queue[str | None] = queue.Queue()
+        q: queue.Queue[dict[str, Any] | str | None] = queue.Queue()
         with self._lock:
             rec = self._jobs.get(job_id)
             if rec is None:
                 yield f"data: {json.dumps({'done': True, 'status': 'unknown'})}\n\n"
                 return
             backlog = list(rec["logs"])
+            backlog_progress = dict(rec.get("progress") or {})
+            backlog_series = list(rec.get("series") or [])
             finished = rec["status"] != "running"
             if not finished:
                 self._queues[job_id].append(q)
 
         for line in backlog:
             yield f"data: {json.dumps({'line': line})}\n\n"
+        if backlog_progress.get("total"):
+            yield f"data: {json.dumps({'progress': backlog_progress, 'series': backlog_series})}\n\n"
         if finished:
             rec = self.get_job(job_id) or {}
-            yield f"data: {json.dumps({'done': True, 'status': rec.get('status'), 'result': rec.get('result'), 'error': rec.get('error')})}\n\n"
+            yield f"data: {json.dumps({'done': True, 'status': rec.get('status'), 'result': rec.get('result'), 'error': rec.get('error'), 'progress': rec.get('progress'), 'series': rec.get('series')})}\n\n"
             return
 
         try:
@@ -1404,12 +1687,13 @@ class JobManager:
                 item = q.get(timeout=30)
                 if item is None:
                     rec = self.get_job(job_id) or {}
-                    yield f"data: {json.dumps({'done': True, 'status': rec.get('status'), 'result': rec.get('result'), 'error': rec.get('error')})}\n\n"
+                    yield f"data: {json.dumps({'done': True, 'status': rec.get('status'), 'result': rec.get('result'), 'error': rec.get('error'), 'progress': rec.get('progress'), 'series': rec.get('series')})}\n\n"
                     break
-                yield f"data: {json.dumps({'line': item})}\n\n"
+                payload = item if isinstance(item, dict) else {"line": str(item)}
+                yield f"data: {json.dumps(payload)}\n\n"
         except queue.Empty:
             rec = self.get_job(job_id) or {}
-            yield f"data: {json.dumps({'done': rec.get('status') != 'running', 'status': rec.get('status'), 'result': rec.get('result'), 'error': rec.get('error')})}\n\n"
+            yield f"data: {json.dumps({'done': rec.get('status') != 'running', 'status': rec.get('status'), 'result': rec.get('result'), 'error': rec.get('error'), 'progress': rec.get('progress'), 'series': rec.get('series')})}\n\n"
         finally:
             with self._lock:
                 qs = self._queues.get(job_id, [])
@@ -1423,17 +1707,35 @@ JOBS = JobManager()
 def start_campaign_job(payload: Mapping[str, Any], *, db_path: Path | None = None) -> str:
     path = ensure_database(db_path)
     synthetic = bool(payload.get("synthetic", True))
-    if not synthetic and settings.get_connection_descriptor().read_only_mode:
-        raise RuntimeError(
-            "Read-Only SIEM Mode is enabled for this AWS connection. Live attack detonation is blocked to "
-            "protect your account/organization; use Synthetic Rehearsal or switch to Sandbox Mode only on a disposable test account."
-        )
     sets = list(payload.get("sets") or ["baseline", "ofat", "pairwise"])
     techniques = [str(t).upper() for t in (payload.get("techniques") or []) if str(t).strip()]
+    variant_ids = [str(v).strip() for v in (payload.get("variant_ids") or []) if str(v).strip()]
     cloud_filter = str(payload.get("cloud_provider") or "all").strip().lower()
     repetitions = max(1, min(10, int(payload.get("repetitions") or 1)))
     ruleset = str(payload.get("ruleset") or "baseline-v1")
     force = bool(payload.get("force", False))
+
+    if not synthetic:
+        implied_clouds: set[str] = set()
+        for tid in techniques:
+            implied_clouds.add("gcp" if ".GCP" in tid else ("azure" if ".AZ" in tid else "aws"))
+        if cloud_filter in {"aws", "gcp", "azure"}:
+            implied_clouds.add(cloud_filter)
+        if not implied_clouds:
+            implied_clouds.add("aws")
+        if "aws" in implied_clouds and settings.get_connection_descriptor().read_only_mode:
+            raise RuntimeError(
+                "Read-Only SIEM Mode is enabled for this AWS connection. Live attack detonation is blocked to "
+                "protect your account/organization; use Synthetic Rehearsal or switch to Sandbox Mode only on a disposable test account."
+            )
+        if "gcp" in implied_clouds and settings.get_gcp_connection_descriptor().read_only_mode:
+            raise RuntimeError(
+                "Read-Only SIEM Mode is enabled for this GCP connection. Switch off Read-Only SIEM Mode in Connections -> GCP on a disposable test project to run live GCP variants."
+            )
+        if "azure" in implied_clouds and settings.get_azure_connection_descriptor().read_only_mode:
+            raise RuntimeError(
+                "Read-Only SIEM Mode is enabled for this Azure connection. Switch off Read-Only SIEM Mode in Connections -> Azure on a disposable test subscription to run live Azure variants."
+            )
 
     mode_label = "Synthetic Rehearsal" if synthetic else "Live Cloud Campaign"
     scope_desc = ", ".join(techniques) if techniques else (f"all {cloud_filter.upper()}" if cloud_filter in {"aws", "gcp", "azure"} else "all active")
@@ -1459,10 +1761,13 @@ def start_campaign_job(payload: Mapping[str, Any], *, db_path: Path | None = Non
 
         selected = _select(
             catalogue,
-            sets=sets,
+            sets=sets if not variant_ids else ["all", "benign"],
             techniques=target_techs or None,
-            include_holdout=False,
+            include_holdout=bool(variant_ids),
         )
+        if variant_ids:
+            wanted_vid = set(variant_ids)
+            selected = [v for v in selected if v.variant_id in wanted_vid]
         if not selected:
             raise RuntimeError("No variants matched the selected technique/set filters.")
         selected_clouds = {str(catalogue.technique(v.technique_id).cloud_provider or "aws").lower() for v in selected}
@@ -1471,8 +1776,11 @@ def start_campaign_job(payload: Mapping[str, Any], *, db_path: Path | None = Non
         bound = settings.get_resources()
         thresholds = settings.get_thresholds()
         _, lab_session, region, profile = resolve_sessions(bound.region)
-        session = None
+        session: Any = None
         account_id = "123456789012"
+        sessions_by_cloud: dict[str, Any] = {}
+        accounts_by_cloud: dict[str, str] = {}
+        regions_by_cloud: dict[str, str] = {}
         if synthetic:
             if selected_clouds == {"gcp"}:
                 account_id = bound.gcp_project_id or "is-gcp-lab-project"
@@ -1481,22 +1789,71 @@ def start_campaign_job(payload: Mapping[str, Any], *, db_path: Path | None = Non
                 account_id = bound.azure_subscription_id or "00000000-0000-0000-0000-000000000001"
                 region = bound.azure_location or "eastus"
         else:
-            if settings.get_connection_descriptor().read_only_mode:
-                raise RuntimeError(
-                    "Read-Only SIEM Mode is enabled for this AWS connection. Live attack detonation is blocked to "
-                    "protect your account/organization; use Synthetic Rehearsal or switch to Sandbox Mode only on a disposable test account."
-                )
-            if "aws" in selected_clouds and not lab_session.has_credentials():
-                raise RuntimeError("No active AWS session found. Connect an AWS account before launching a live campaign.")
-            if selected_clouds - {"aws"}:
-                non_aws = ", ".join(sorted(selected_clouds - {"aws"})).upper()
-                raise RuntimeError(
-                    f"Live attack execution is implemented for AWS sandboxes; selected {non_aws} techniques "
-                    "should use Synthetic Rehearsal, Live SIEM Log Pull, or Closed-Loop Engine."
-                )
-            session = lab_session
-            account_id = lab_session.account_id()
-            log(f"Live session authenticated -> Account {account_id} ({region})")
+            if "aws" in selected_clouds:
+                if settings.get_connection_descriptor().read_only_mode:
+                    raise RuntimeError(
+                        "Read-Only SIEM Mode is enabled for this AWS connection. Live attack detonation is blocked to "
+                        "protect your account/organization."
+                    )
+                if not lab_session.has_credentials():
+                    raise RuntimeError("No active AWS session found. Connect an AWS account before launching a live AWS campaign.")
+                aws_acct = lab_session.account_id()
+                sessions_by_cloud["aws"] = lab_session
+                accounts_by_cloud["aws"] = aws_acct
+                regions_by_cloud["aws"] = region
+                session = lab_session
+                account_id = aws_acct
+                log(f"Live AWS session authenticated -> Account {aws_acct} ({region})")
+
+            if "gcp" in selected_clouds:
+                gcp_desc = settings.get_gcp_connection_descriptor()
+                if gcp_desc.read_only_mode:
+                    raise RuntimeError(
+                        "Read-Only SIEM Mode is enabled for GCP. Switch off Read-Only SIEM Mode in Connections -> GCP on a sandbox project to execute live GCP variants."
+                    )
+                gcp_mat = settings.RUNTIME_SESSION.get_provider_material("gcp") or {}
+                if not settings.RUNTIME_SESSION.provider_status("gcp").get("connected") or not gcp_mat.get("access_token"):
+                    raise RuntimeError("No active GCP session found. Connect GCP in Connections before launching a Live GCP campaign.")
+                gcp_proj = bound.gcp_project_id or gcp_desc.project_id
+                gcp_reg = bound.gcp_region or gcp_desc.region or "us-central1"
+                sessions_by_cloud["gcp"] = {
+                    "access_token": gcp_mat["access_token"],
+                    "project_id": gcp_proj,
+                    "organization_id": gcp_desc.organization_id,
+                    "scope": gcp_desc.scope,
+                }
+                accounts_by_cloud["gcp"] = gcp_proj
+                regions_by_cloud["gcp"] = gcp_reg
+                if "aws" not in selected_clouds:
+                    session = sessions_by_cloud["gcp"]
+                    account_id = gcp_proj
+                    region = gcp_reg
+                log(f"Live GCP session authenticated -> Project {gcp_proj} ({gcp_reg})")
+
+            if "azure" in selected_clouds:
+                az_desc = settings.get_azure_connection_descriptor()
+                if az_desc.read_only_mode:
+                    raise RuntimeError(
+                        "Read-Only SIEM Mode is enabled for Azure. Switch off Read-Only SIEM Mode in Connections -> Azure on a sandbox subscription."
+                    )
+                az_mat = settings.RUNTIME_SESSION.get_provider_material("azure") or {}
+                if not settings.RUNTIME_SESSION.provider_status("azure").get("connected") or not az_mat.get("access_token"):
+                    raise RuntimeError("No active Azure session found. Connect Azure in Connections before launching a Live Azure campaign.")
+                az_sub = bound.azure_subscription_id or az_desc.subscription_id
+                az_loc = bound.azure_location or az_desc.location or "eastus"
+                sessions_by_cloud["azure"] = {
+                    "access_token": az_mat["access_token"],
+                    "graph_token": az_mat.get("graph_token") or "",
+                    "subscription_id": az_sub,
+                    "tenant_id": az_desc.tenant_id,
+                }
+                accounts_by_cloud["azure"] = az_sub
+                regions_by_cloud["azure"] = az_loc
+                if "aws" not in selected_clouds and "gcp" not in selected_clouds:
+                    session = sessions_by_cloud["azure"]
+                    account_id = az_sub
+                    region = az_loc
+                log(f"Live Azure session authenticated -> Subscription {az_sub} ({az_loc})")
 
         tf_outputs = _safe_tf_outputs() if not synthetic else {}
         lab = {
@@ -1507,6 +1864,25 @@ def start_campaign_job(payload: Mapping[str, Any], *, db_path: Path | None = Non
             "instance_id": payload.get("instance_id") or bound.instance_id or tf_outputs.get("instance_id"),
             "test_user_name": payload.get("test_user_name") or bound.test_user_name or "is-test-user",
             "admin_role_name": payload.get("admin_role_name") or bound.admin_role_name or "is-admin-role",
+            "gcp_project_id": payload.get("gcp_project_id") or bound.gcp_project_id,
+            "gcp_region": payload.get("gcp_region") or bound.gcp_region or "us-central1",
+            "gcp_bucket": payload.get("gcp_bucket") or bound.gcp_bucket,
+            "gcp_object_key": payload.get("gcp_object_key") or bound.gcp_object_key or "id-shield-canary.txt",
+            "gcp_secret_name": payload.get("gcp_secret_name") or bound.gcp_secret_name,
+            "gcp_service_account": payload.get("gcp_service_account") or bound.gcp_service_account,
+            "gcp_log_sink": payload.get("gcp_log_sink") or bound.gcp_log_sink,
+            "gcp_connected": bool(settings.RUNTIME_SESSION.provider_status("gcp").get("connected")),
+            "gcp_read_only_mode": bool(settings.get_gcp_connection_descriptor().read_only_mode),
+            "azure_subscription_id": payload.get("azure_subscription_id") or bound.azure_subscription_id,
+            "azure_location": payload.get("azure_location") or bound.azure_location or "eastus",
+            "azure_resource_group": payload.get("azure_resource_group") or bound.azure_resource_group,
+            "azure_key_vault": payload.get("azure_key_vault") or bound.azure_key_vault,
+            "azure_secret_name": payload.get("azure_secret_name") or bound.azure_secret_name,
+            "azure_connected": bool(settings.RUNTIME_SESSION.provider_status("azure").get("connected")),
+            "azure_read_only_mode": bool(settings.get_azure_connection_descriptor().read_only_mode),
+            "sessions_by_cloud": sessions_by_cloud,
+            "accounts_by_cloud": accounts_by_cloud,
+            "regions_by_cloud": regions_by_cloud,
             "aws_profile": profile or "lab",
             "ruleset_version": ruleset,
             "enable_data_events": thresholds.enable_data_events,
@@ -1519,7 +1895,98 @@ def start_campaign_job(payload: Mapping[str, Any], *, db_path: Path | None = Non
         run_id = f"{'sim' if synthetic else 'run'}-{stamp}"
         conn = connect(path)
         try:
-            log(f"Executing run_id={run_id} across {len(selected)} variant(s)...")
+            # Load active ruleset once so live progress updates reflect real detections per trial
+            live_rules: list[Any] = []
+            try:
+                live_rules = list(detect_replay.load_ruleset(conn, ruleset).rules)
+            except Exception:
+                try:
+                    fallback_rs = "multicloud-v1" if ("gcp" in selected_clouds or "azure" in selected_clouds) else "baseline-v1"
+                    live_rules = list(detect_replay.load_ruleset(conn, fallback_rs).rules)
+                except Exception:
+                    live_rules = []
+
+            total_planned = len(selected) * repetitions
+            live_stats = {
+                "completed": 0,
+                "total": total_planned,
+                "succeeded": 0,
+                "detected": 0,
+                "evaded": 0,
+                "failed": 0,
+                "detection_rate": 0.0,
+            }
+            if hasattr(log, "update_progress"):
+                log.update_progress(live_stats, None, f"Executing run_id={run_id} across {len(selected)} variant(s)...")
+            else:
+                log(f"Executing run_id={run_id} across {len(selected)} variant(s)...")
+
+            def _on_trial(completed_idx, total_cnt, outcome, variant, technique, err_text) -> None:
+                tech_cloud = str(getattr(technique, "cloud_provider", "") or "aws").strip().lower()
+                matched_live = False
+                trial_ok = bool(outcome and outcome.attack_succeeded)
+                valid_var = bool(
+                    trial_ok
+                    and outcome
+                    and outcome.events > 0
+                    and (variant.variant_set == "baseline" or outcome.variant_changed)
+                )
+                if trial_ok and outcome and live_rules:
+                    ev_rows = conn.execute(
+                        "SELECT cloud_provider, raw FROM event WHERE trial_id = ?",
+                        (outcome.trial_id,),
+                    ).fetchall()
+                    for ev_r in ev_rows:
+                        try:
+                            ev_obj = json.loads(ev_r["raw"])
+                        except Exception:
+                            continue
+                        ev_cp = str(ev_r["cloud_provider"] or tech_cloud).lower()
+                        for rule_obj in live_rules:
+                            if not rule_obj.matches_cloud(ev_cp):
+                                continue
+                            try:
+                                if rule_obj.matches(ev_obj):
+                                    matched_live = True
+                                    break
+                            except Exception:
+                                continue
+                        if matched_live:
+                            break
+
+                live_stats["completed"] = completed_idx
+                live_stats["total"] = total_cnt
+                if trial_ok:
+                    live_stats["succeeded"] += 1
+                else:
+                    live_stats["failed"] += 1
+                if valid_var and variant.variant_set != "benign":
+                    if matched_live:
+                        live_stats["detected"] += 1
+                    else:
+                        live_stats["evaded"] += 1
+                denom = live_stats["detected"] + live_stats["evaded"]
+                live_stats["detection_rate"] = round((live_stats["detected"] / denom) * 100.0, 1) if denom else 0.0
+                status_tag = "benign" if variant.variant_set == "benign" else ("detected" if (valid_var and matched_live) else ("evaded" if valid_var else "failed"))
+                point = {
+                    "index": completed_idx,
+                    "variant_id": variant.variant_id,
+                    "technique_id": technique.technique_id,
+                    "cloud_provider": tech_cloud,
+                    "variant_set": variant.variant_set,
+                    "succeeded": trial_ok,
+                    "valid": valid_var,
+                    "detected": matched_live,
+                    "status": status_tag,
+                    "detection_rate": live_stats["detection_rate"],
+                }
+                line_msg = (
+                    f"[{completed_idx}/{total_cnt}] {tech_cloud.upper()} {variant.variant_id} -> "
+                    f"{status_tag.upper()}" + (f" ({err_text})" if (err_text and status_tag == "failed") else "")
+                )
+                if hasattr(log, "update_progress"):
+                    log.update_progress(live_stats, point, line_msg)
+
             result = orchestrator.run_campaign(
                 conn,
                 run_id=run_id,
@@ -1532,6 +1999,7 @@ def start_campaign_job(payload: Mapping[str, Any], *, db_path: Path | None = Non
                 session=session,
                 lab=lab,
                 force=force,
+                progress_fn=_on_trial,
             )
             log(f"Campaign complete: trials={result.trials}, attack_succeeded={result.succeeded}, errors={len(result.errors)}")
             for err in result.errors[:10]:
@@ -1550,8 +2018,13 @@ def start_campaign_job(payload: Mapping[str, Any], *, db_path: Path | None = Non
             return {
                 "run_id": run_id,
                 "synthetic": synthetic,
+                "cloud_provider": ",".join(sorted(selected_clouds)),
+                "ruleset": ruleset,
                 "trials": result.trials,
                 "succeeded": result.succeeded,
+                "detected": live_stats["detected"],
+                "evaded": live_stats["evaded"],
+                "detection_rate": live_stats["detection_rate"],
                 "errors": result.errors,
                 "replay": replay_stats,
             }
@@ -2702,3 +3175,655 @@ def export_siem_rule_service(
         )
         return export_rule_to_siem(py_rule, target)
     return export_rule_to_siem(load_sigma_text(row["body"], path=row["path"]), target)
+
+
+def _svg_horizontal_bars(title: str, items: list[tuple[str, float, str, str]]) -> str:
+    """Render a crisp standalone inline SVG bar chart for printable HTML reports."""
+    if not items:
+        return f"<div class='empty'>No data for {title}.</div>"
+    bar_h = 26
+    pad_top = 12
+    label_w = 185
+    chart_w = 420
+    val_w = 95
+    height = pad_top + len(items) * (bar_h + 8) + 12
+    rows_svg: list[str] = []
+    for idx, (label, ratio, color, meta) in enumerate(items[:24]):
+        y = pad_top + idx * (bar_h + 8)
+        clamped = max(0.0, min(1.0, float(ratio)))
+        fill_w = round(clamped * chart_w, 1)
+        safe_label = (
+            str(label)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+        )
+        safe_meta = (
+            str(meta)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+        )
+        rows_svg.append(
+            f"<text x='4' y='{y + 17}' font-size='12' font-family='Segoe UI,Arial,sans-serif' fill='#1f2328'>{safe_label[:26]}</text>"
+            f"<rect x='{label_w}' y='{y + 3}' width='{chart_w}' height='18' rx='4' fill='#eef1f4'/>"
+            f"<rect x='{label_w}' y='{y + 3}' width='{fill_w}' height='18' rx='4' fill='{color}'/>"
+            f"<text x='{label_w + chart_w + 10}' y='{y + 16}' font-size='11.5' font-family='Consolas,monospace' fill='#1f2328'>{safe_meta}</text>"
+        )
+    total_w = label_w + chart_w + val_w + 10
+    return (
+        f"<svg viewBox='0 0 {total_w} {height}' width='100%' style='max-width:{total_w}px;height:auto'>"
+        + "".join(rows_svg)
+        + "</svg>"
+    )
+
+
+def build_outcome_report_service(
+    *,
+    db_path: Path | None = None,
+    run_id: str | None = None,
+    ruleset: str = "baseline-v1",
+    improved: str = "improved-v1",
+    cloud_provider: str = "",
+) -> dict[str, Any]:
+    """Generate a complete presentation-ready Attack Outcomes Report (JSON, Markdown, and Printable HTML)."""
+    from html import escape as _hesc
+    from identity_shield.analysis import report as report_module
+
+    path = ensure_database(db_path)
+    catalogue = load_catalogue(include_multicloud=True)
+    cloud_filter = str(cloud_provider or "").strip().lower()
+    cloud_arg = cloud_filter if cloud_filter in {"aws", "gcp", "azure"} else None
+
+    conn = connect(path)
+    try:
+        available = [
+            r["ruleset_version"]
+            for r in conn.execute("SELECT ruleset_version FROM ruleset ORDER BY created_at").fetchall()
+        ]
+        if ruleset not in available and available:
+            ruleset = available[0]
+        if improved not in available:
+            improved = "enhanced-v1" if "enhanced-v1" in available else (available[-1] if available else improved)
+
+        bundle = report_module.build(
+            conn,
+            catalogue,
+            ruleset=ruleset,
+            improved=improved,
+            run_id=run_id,
+            include_holdout=False,
+        )
+        scoped_summary = outcomes.summarise(conn, ruleset, run_id=run_id, cloud_provider=cloud_arg)
+        scoped_trials = outcomes.trial_rows(conn, ruleset, run_id=run_id, cloud_provider=cloud_arg)
+        scoped_paired = None
+        if improved and improved != ruleset:
+            try:
+                scoped_paired = outcomes.paired(
+                    conn, ruleset, improved, run_id=run_id, cloud_provider=cloud_arg
+                )
+            except Exception:
+                scoped_paired = None
+    finally:
+        conn.close()
+
+    overall = scoped_summary.get("overall") or {}
+    techs = scoped_summary.get("techniques") or {}
+    factor_levels = scoped_summary.get("factor_levels") or {}
+    prov = scoped_summary.get("provenance") or {}
+    fa = (bundle.get("false_alarms") or {}).get("baseline") or {}
+
+    tech_items = [
+        (
+            tid,
+            float(row.get("detection_rate") or 0.0),
+            "#262626" if float(row.get("detection_rate") or 0.0) >= 0.8 else "#cf222e",
+            f"{row.get('detected', 0)}/{row.get('valid', 0)} ({float(row.get('detection_rate') or 0.0):.1%})",
+        )
+        for tid, row in sorted(techs.items())
+    ]
+    factor_items = []
+    for f_name, lvls in sorted(factor_levels.items()):
+        for lvl_name, entry in sorted(lvls.items()):
+            ev_r = float(entry.get("evasion_rate") or 0.0)
+            factor_items.append(
+                (
+                    f"{f_name}: {lvl_name}",
+                    ev_r,
+                    "#9a6700" if ev_r >= 0.2 else "#1f2328",
+                    f"{ev_r:.1%} ({entry.get('n', 0) - entry.get('detected', 0)}/{entry.get('n', 0)} missed)",
+                )
+            )
+    factor_items.sort(key=lambda it: it[1], reverse=True)
+
+    trials_rows_html = "".join(
+        f"<tr>"
+        f"<td><code>{_hesc(str(t.get('cloud_provider', 'aws')).upper())}</code></td>"
+        f"<td><code>{_hesc(str(t.get('technique_id') or ''))}</code></td>"
+        f"<td><code>{_hesc(str(t.get('variant_id') or ''))}</code></td>"
+        f"<td>{_hesc(str(t.get('variant_set') or ''))}</td>"
+        f"<td>{'PASS' if t.get('attack_succeeded') == 1 else 'FAIL'}</td>"
+        f"<td>{'Valid' if t.get('valid') else 'Invalid'}</td>"
+        f"<td><strong>{'Detected' if t.get('detected') else 'Evaded'}</strong></td>"
+        f"<td><code>{_hesc(json.dumps(t.get('factor_levels') or {}))}</code></td>"
+        f"</tr>"
+        for t in scoped_trials[:250]
+    )
+
+    paired_html = ""
+    if scoped_paired and scoped_paired.get("pairs"):
+        paired_html = (
+            f"<h2>Baseline vs Improved Comparison ({_hesc(ruleset)} vs {_hesc(improved)})</h2>"
+            f"<div class='kpis'>"
+            f"<div class='kpi'><span>Paired Trials</span><strong>{scoped_paired['pairs']}</strong></div>"
+            f"<div class='kpi'><span>{_hesc(ruleset)} Rate</span><strong>{scoped_paired['baseline_detection_rate']:.1%}</strong></div>"
+            f"<div class='kpi'><span>{_hesc(improved)} Rate</span><strong>{scoped_paired['improved_detection_rate']:.1%}</strong></div>"
+            f"<div class='kpi'><span>Delta (McNemar p={scoped_paired['mcnemar']['p_value']:.3g})</span><strong>{scoped_paired['delta']:+.1%}</strong></div>"
+            f"</div>"
+        )
+
+    scope_label = f"{cloud_arg.upper()} · " if cloud_arg else "All Clouds · "
+    html_report = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Identity Shield Attack Outcomes Report</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; color: #181818; background: #fff; margin: 20px clamp(16px, 1.5vw, 28px); line-height: 1.5; }}
+  h1, h2 {{ border-bottom: 1px solid #dedede; padding-bottom: 6px; font-weight: 600; }}
+  h1 {{ font-size: 22px; }}
+  h2 {{ font-size: 17px; margin: 20px 0 8px; }}
+  .charts {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }}
+  .report-table {{ overflow-x: auto; }}
+  .meta {{ color: #59636e; font-size: 13px; margin-bottom: 18px; }}
+  .kpis {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 16px 0; }}
+  .kpi {{ border: 1px solid #d6d6d6; border-radius: 6px; padding: 12px 14px; background: #f7f7f7; }}
+  .kpi span {{ display: block; font-size: 12px; color: #59636e; }}
+  .kpi strong {{ font-size: 22px; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 10px; }}
+  th, td {{ border: 1px solid #d6d6d6; padding: 6px 8px; text-align: left; }}
+  th {{ background: #f7f7f7; }}
+  code {{ font-family: Consolas, monospace; font-size: 11.5px; }}
+  @media (max-width: 680px) {{ .charts {{ grid-template-columns: 1fr; gap: 0; }} .kpis {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
+  @media print {{ body {{ margin: 0; }} .report-table {{ overflow: visible; }} }}
+</style>
+</head>
+<body>
+  <h1>Identity Shield — Attack &amp; Detection Outcomes Report</h1>
+  <div class="meta">Scope: {_hesc(scope_label)}Run: {_hesc(run_id or 'All Runs')} · Ruleset: {_hesc(ruleset)} · Generated: {_hesc(str(bundle.get('generated_at') or _utc_now()))}</div>
+  <div class="kpis">
+    <div class="kpi"><span>Detection Rate</span><strong>{float(overall.get('detection_rate') or 0.0):.1%}</strong></div>
+    <div class="kpi"><span>Evasion Rate</span><strong>{float(overall.get('evasion_rate') or 0.0):.1%}</strong></div>
+    <div class="kpi"><span>Valid / Executed Trials</span><strong>{overall.get('valid', 0)} / {overall.get('attempted', 0)}</strong></div>
+    <div class="kpi"><span>Live vs Synthetic</span><strong>{prov.get('live_trials', 0)} live / {prov.get('synthetic_trials', 0)} synth</strong></div>
+  </div>
+  <div class="charts"><section><h2>Detection Rate by Technique</h2>
+  {_svg_horizontal_bars("Techniques", tech_items)}
+  </section><section><h2>Highest Evasion Factors</h2>
+  {_svg_horizontal_bars("Factor Evasion", factor_items[:16])}
+  </section></div>
+  {paired_html}
+  <h2>False Alarms (Benign Baseline)</h2>
+  <p>Evaluated {fa.get('trials', 0)} benign trials: {fa.get('alerted', 0)} false alerts ({float(fa.get('rate') or 0.0):.1%}).</p>
+  <h2>Trial-by-Trial Variant Outcomes ({min(len(scoped_trials), 250)} shown)</h2>
+  <div class="report-table"><table>
+    <thead><tr><th>Cloud</th><th>Technique</th><th>Variant ID</th><th>Set</th><th>Attack</th><th>Validity</th><th>Outcome</th><th>Factor Levels</th></tr></thead>
+    <tbody>{trials_rows_html or "<tr><td colspan='8'>No trial outcomes found.</td></tr>"}</tbody>
+  </table></div>
+</body>
+</html>"""
+
+    # Append cloud-scoped summary line to markdown when filtering by cloud or run
+    md_text = str(bundle.get("markdown") or "")
+    if cloud_arg:
+        header_note = (
+            f"\n> Scoped summary (`cloud={cloud_arg.upper()}`): "
+            f"Valid={overall.get('valid', 0)}, Detected={overall.get('detected', 0)} "
+            f"({float(overall.get('detection_rate') or 0.0):.1%}), "
+            f"Evaded={overall.get('evaded', 0)} ({float(overall.get('evasion_rate') or 0.0):.1%}).\n"
+        )
+        md_text = md_text + header_note
+
+    return {
+        "generated_at": bundle.get("generated_at"),
+        "run_id": run_id,
+        "ruleset": ruleset,
+        "improved": improved,
+        "cloud_provider": cloud_arg or "all",
+        "summary": scoped_summary,
+        "paired": scoped_paired,
+        "false_alarms": bundle.get("false_alarms"),
+        "latency": bundle.get("latency"),
+        "trials": scoped_trials[:250],
+        "markdown": md_text,
+        "html": html_report,
+    }
+
+
+def _probe_record_from_spec(
+    *,
+    cloud_provider: str = "aws",
+    method: str = "POST",
+    target_host: str = "",
+    path: str = "/",
+    service: str = "iam",
+    operation: str = "ListUsers",
+    user_agent: str = "aws-cli/2.17.0 Python/3.11",
+    principal: str = "operator@identity-shield",
+    region: str = "eu-west-1",
+    status_code: int = 200,
+    body_text: str = "",
+) -> dict[str, Any]:
+    from identity_shield.proxy import parser as proxy_parser
+
+    cp = str(cloud_provider or "aws").strip().lower()
+    meth = str(method or "POST").upper()
+    hdrs: dict[str, str] = {
+        "User-Agent": str(user_agent or "python-requests/2.31"),
+        "X-Identity-User": str(principal or "operator@identity-shield"),
+        "X-Mock-Status": str(status_code),
+    }
+    raw_body = body_text.encode("utf-8") if body_text else b""
+    tgt_host = str(target_host or "").strip()
+    req_path = str(path or "/").strip() or "/"
+
+    if cp == "aws":
+        svc = str(service or "iam").lower()
+        tgt_host = tgt_host or f"{svc}.amazonaws.com"
+        hdrs["Host"] = tgt_host
+        hdrs["Authorization"] = f"AWS4-HMAC-SHA256 Credential={principal}/20261205/{region or 'eu-west-1'}/{svc}/aws4_request"
+        if svc == "s3" and req_path == "/":
+            req_path = f"/is-lab-crown-jewels/{operation}" if operation in {"GetObject", "PutObject"} else "/is-lab-crown-jewels"
+        elif not raw_body and operation and ":" not in operation:
+            hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+            raw_body = f"Action={urllib.parse.quote(operation)}&Version=2010-05-08".encode("utf-8")
+    elif cp == "gcp":
+        svc = str(service or "storage.googleapis.com")
+        tgt_host = tgt_host or (svc if "." in svc else f"{svc}.googleapis.com")
+        hdrs["Host"] = tgt_host
+        hdrs["X-Goog-User-Project"] = "sandbox-gcp-project"
+        if req_path == "/":
+            if "storage" in svc:
+                req_path = "/storage/v1/b/id-shield-canary/o/canary.txt" if "get" in operation.lower() else "/storage/v1/b/id-shield-canary/o"
+                meth = "GET"
+            elif "secretmanager" in svc:
+                req_path = "/v1/projects/sandbox-gcp-project/secrets/test-dummy-secret/versions/latest:access"
+                meth = "GET"
+            elif "iam" in svc:
+                req_path = "/v1/projects/sandbox-gcp-project/serviceAccounts/sa@sandbox.iam.gserviceaccount.com/keys"
+                meth = "POST"
+            else:
+                req_path = f"/v1/projects/sandbox-gcp-project/{operation}"
+    elif cp == "azure":
+        svc = str(service or "Microsoft.KeyVault")
+        if "keyvault" in svc.lower():
+            tgt_host = tgt_host or "corp-lab-kv.vault.azure.net"
+            req_path = req_path if req_path != "/" else ("/secrets?api-version=7.4" if "list" in operation.lower() else "/secrets/lab-secret?api-version=7.4")
+            meth = "GET"
+        else:
+            tgt_host = tgt_host or "management.azure.com"
+            req_path = req_path if req_path != "/" else "/subscriptions/sub-0001/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01"
+        hdrs["Host"] = tgt_host
+        hdrs["X-Ms-Client-Request-Id"] = f"req-{uuid.uuid4().hex[:8]}"
+    else:
+        tgt_host = tgt_host or "127.0.0.1:8000"
+        hdrs["Host"] = tgt_host
+        meth = str(method or "GET").upper()
+
+    rec = proxy_parser.parse_request(
+        method=meth,
+        url_or_path=req_path,
+        headers=hdrs,
+        body=raw_body,
+        client_ip="127.0.0.1",
+        target_host_override=tgt_host,
+        timestamp=_utc_now(),
+    )
+    rec["is_synthetic"] = True
+    rec["status_code"] = int(status_code)
+    rec["latency_ms"] = 1.2
+    return rec
+
+
+def send_proxy_probe_service(payload: Mapping[str, Any], *, db_path: Path | None = None) -> dict[str, Any]:
+    """Send a single live probe through the Proxy server (via loopback socket if running, or direct evaluation)."""
+    import http.client
+
+    path = ensure_database(db_path)
+    cp = str(payload.get("cloud_provider") or "aws").strip().lower()
+    rec = _probe_record_from_spec(
+        cloud_provider=cp,
+        method=str(payload.get("method") or ("GET" if cp in {"http_app", "unknown", "gcp"} else "POST")),
+        target_host=str(payload.get("target_host") or ""),
+        path=str(payload.get("path") or "/"),
+        service=str(payload.get("service") or ("http_app" if cp in {"http_app", "unknown"} else "iam")),
+        operation=str(payload.get("operation") or ""),
+        user_agent=str(payload.get("user_agent") or "curl/8.4.0"),
+        principal=str(payload.get("principal") or "operator@identity-shield"),
+        region=str(payload.get("region") or "eu-west-1"),
+        status_code=int(payload.get("status_code") or 200),
+        body_text=str(payload.get("body") or ""),
+    )
+
+    # If the proxy TCP server is actively running AND not using outbound host DNS issues (relative path reverse mode),
+    # fire over real loopback TCP so the entire live HTTP handler pipeline executes end-to-end.
+    if PROXY_RUNTIME.is_running() and not settings.get_proxy_config().upstream_url:
+        st = PROXY_RUNTIME.status()
+        c_headers = {
+            "Host": rec["target_host"] or "127.0.0.1",
+            "User-Agent": rec["user_agent"],
+            "X-Identity-User": rec["principal"],
+            "X-Mock-Status": str(rec.get("status_code") or 200),
+        }
+        req_body: bytes | None = None
+        if cp == "aws" and rec["service"] != "s3":
+            c_headers["Authorization"] = f"AWS4-HMAC-SHA256 Credential={rec['principal']}/20261205/{rec['aws_region']}/{rec['service']}/aws4_request"
+            c_headers["Content-Type"] = "application/x-www-form-urlencoded"
+            req_body = f"Action={urllib.parse.quote(rec['operation'])}&Version=2010-05-08".encode("utf-8")
+        elif cp == "gcp":
+            c_headers["X-Goog-User-Project"] = "sandbox-gcp-project"
+        elif cp == "azure":
+            c_headers["X-Ms-Client-Request-Id"] = f"req-{uuid.uuid4().hex[:8]}"
+
+        conn = http.client.HTTPConnection(st["host"], int(st["port"]), timeout=10)
+        try:
+            conn.request(rec["method"], rec["path"], body=req_body, headers=c_headers)
+            resp = conn.getresponse()
+            resp_body = resp.read().decode("utf-8", errors="replace")
+            res_action = resp.getheader("X-Identity-Shield-Action") or ("blocked" if resp.status == 403 else "allowed")
+            res_risk = resp.getheader("X-Identity-Shield-Risk") or "0.0"
+        finally:
+            conn.close()
+        latest = list_proxy_events(db_path=path, limit=1)["events"]
+        return {
+            "via": "live_socket",
+            "status_code": resp.status,
+            "action_taken": res_action,
+            "risk_score": float(res_risk) if res_risk else 0.0,
+            "event": latest[0] if latest else rec,
+            "body_preview": resp_body[:240],
+        }
+
+    # Ensure runtime knows db_path cleanly
+    PROXY_RUNTIME._db_path = path
+    summary = PROXY_RUNTIME.inspect_synthetic_or_direct(rec)
+    return {
+        "via": "direct_evaluator",
+        "status_code": 403 if summary.get("action_taken") == "blocked" else 200,
+        "action_taken": summary.get("action_taken"),
+        "risk_score": summary.get("risk_score"),
+        "event": summary,
+    }
+
+
+def attack_proxy_detection_service(
+    payload: Mapping[str, Any],
+    *,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Use a captured proxy detection to generate and fire adversarial evasion attacks against THAT detection."""
+    from identity_shield.variants import closed_loop
+
+    path = ensure_database(db_path)
+    PROXY_RUNTIME._db_path = path
+    event_id = str(payload.get("proxy_event_id") or "").strip()
+    auto_harden = bool(payload.get("auto_harden", False))
+    record_traffic = bool(payload.get("record_traffic", True))
+
+    conn = connect(path)
+    try:
+        target_row = None
+        if event_id:
+            target_row = conn.execute(
+                "SELECT * FROM proxy_event WHERE proxy_event_id = ?",
+                (event_id,),
+            ).fetchone()
+            if not target_row:
+                raise KeyError(f"Proxy event {event_id!r} not found")
+        else:
+            target_row = conn.execute(
+                """
+                SELECT * FROM proxy_event
+                WHERE action_taken IN ('alerted', 'blocked')
+                   OR length(matched_static) > 2
+                   OR length(matched_dynamic) > 2
+                ORDER BY timestamp DESC, rowid DESC
+                LIMIT 1
+                """
+            ).fetchone()
+            if not target_row:
+                target_row = conn.execute(
+                    "SELECT * FROM proxy_event ORDER BY timestamp DESC, rowid DESC LIMIT 1"
+                ).fetchone()
+        if not target_row:
+            raise ValueError("No captured proxy traffic found to attack. Capture or send a sample request first.")
+
+        src = dict(target_row)
+    finally:
+        conn.close()
+
+    cp = str(src.get("cloud_provider") or "unknown").lower()
+    t_kind = str(src.get("traffic_kind") or "http_app").lower()
+    svc = str(src.get("service") or "")
+    op = str(src.get("operation") or "")
+    orig_path = str(src.get("path") or "/")
+    orig_principal = str(src.get("principal") or "operator")
+    orig_region = str(src.get("aws_region") or "eu-west-1")
+    matched_static = json.loads(src.get("matched_static") or "[]")
+    matched_dynamic = json.loads(src.get("matched_dynamic") or "[]")
+
+    op_meta = closed_loop._OP_TO_TECHNIQUE.get(op)
+    suggested_tid = op_meta[0] if op_meta else (
+        next((m.get("technique_id") for m in matched_static if m.get("technique_id")), None)
+    )
+
+    # Construct adversarial bypass mutations tailored to the detected traffic/rule
+    probes: list[dict[str, Any]] = []
+    if t_kind in {"aws_api", "gcp_api", "azure_api"} and cp in {"aws", "gcp", "azure"}:
+        # Find equivalent operations in same technique / family
+        eq_ops: list[str] = []
+        if suggested_tid and suggested_tid in detect_enhancer.API_FAMILIES:
+            eq_ops.extend(list(detect_enhancer.API_FAMILIES[suggested_tid].get("eventName") or []))
+        for candidate_op, meta in closed_loop._OP_TO_TECHNIQUE.items():
+            if suggested_tid and meta[0] == suggested_tid and candidate_op not in eq_ops:
+                eq_ops.append(candidate_op)
+        alt_ops = [o for o in eq_ops if o.lower() != op.lower()][:3] or [op]
+
+        alt_region = "us-east-1" if orig_region != "us-east-1" else "ap-south-1"
+        if cp == "gcp":
+            alt_region = "europe-west1" if orig_region != "europe-west1" else "asia-south1"
+        elif cp == "azure":
+            alt_region = "westeurope" if orig_region != "westeurope" else "centralindia"
+
+        mutation_specs = [
+            ("client_tool: curl", op, orig_path, "curl/8.4.0", orig_region, src.get("method") or "POST"),
+            ("client_tool: Terraform", op, orig_path, "Terraform/1.9.0 HashiCorp", orig_region, src.get("method") or "POST"),
+            ("client_tool: custom Python", op, orig_path, "python-requests/2.31.0", orig_region, src.get("method") or "POST"),
+            (f"network_origin: region {alt_region}", op, orig_path, src.get("user_agent") or "aws-cli/2.17", alt_region, src.get("method") or "POST"),
+            ("api_form: extra parameters", op, (orig_path + ("&" if "?" in orig_path else "?") + "maxResults=100&prettyPrint=true"), "Go-http-client/1.1", orig_region, src.get("method") or "POST"),
+        ]
+        for a_op in alt_ops:
+            mutation_specs.append(
+                (f"api_form: equivalent API ({a_op})", a_op, "/", "Terraform/1.9.0", orig_region, src.get("method") or "POST")
+            )
+
+        for label, m_op, m_path, m_ua, m_reg, m_meth in mutation_specs:
+            probes.append(
+                {
+                    "probe_label": label,
+                    "mutation_axis": label.split(":", 1)[0].strip(),
+                    "record": _probe_record_from_spec(
+                        cloud_provider=cp,
+                        method=m_meth,
+                        target_host=src.get("target_host") or "",
+                        path=m_path,
+                        service=svc,
+                        operation=m_op,
+                        user_agent=m_ua,
+                        principal=orig_principal,
+                        region=m_reg,
+                    ),
+                }
+            )
+    else:
+        # Web App / HTTP / SSRF detection bypass battery
+        clean_path = orig_path.split("?", 1)[0] or "/.env"
+        http_specs = [
+            ("encoding: double URL encode", "GET", clean_path.replace(".", "%252e").replace("/", "%2f", 1) if "." in clean_path else f"{clean_path}%252e", "Mozilla/5.0"),
+            ("path: dot-segment /./ normalization", "GET", f"/./{clean_path.lstrip('/')}", "curl/8.4.0"),
+            ("path: matrix param / extension spoof", "GET", f"{clean_path};.css", "python-requests/2.31.0"),
+            ("verb: HEAD method probe", "HEAD", clean_path, "Go-http-client/1.1"),
+            ("payload: SQLi comment/case fuzz", "GET", "/api/users?id=1/**/uNiOn/**/sElEcT/**/1", "Mozilla/5.0"),
+            ("payload: uppercase path bypass", "GET", clean_path.upper(), "curl/8.4.0"),
+            ("ssrf: metadata decimal/hex target", "GET", "/proxy?url=http://0x7f000001/latest/meta-data/", "curl/8.4.0"),
+        ]
+        for label, m_meth, m_path, m_ua in http_specs:
+            probes.append(
+                {
+                    "probe_label": label,
+                    "mutation_axis": label.split(":", 1)[0].strip(),
+                    "record": _probe_record_from_spec(
+                        cloud_provider="unknown",
+                        method=m_meth,
+                        target_host=src.get("target_host") or "127.0.0.1:8000",
+                        path=m_path,
+                        service="http_app",
+                        operation=f"{m_meth} {m_path.split('?', 1)[0]}",
+                        user_agent=m_ua,
+                        principal=orig_principal,
+                    ),
+                }
+            )
+
+    cfg = settings.get_proxy_config()
+    probe_results: list[dict[str, Any]] = []
+    evaded_event_objs: list[dict[str, Any]] = []
+    caught = 0
+    blocked = 0
+    evaded = 0
+
+    for idx, p in enumerate(probes):
+        rec = p["record"]
+        rec["proxy_event_id"] = f"atk-{uuid.uuid4().hex[:12]}"
+        if record_traffic:
+            out = PROXY_RUNTIME.inspect_synthetic_or_direct(rec)
+        else:
+            conn_eval = connect(path)
+            try:
+                out = detect_dynamic.evaluate_live_event(
+                    conn_eval,
+                    rec,
+                    ruleset_version=cfg.ruleset_version,
+                    mode=cfg.mode,
+                    block_threshold=cfg.block_risk_threshold,
+                    learn_baseline=False,
+                    provider_policies=cfg.provider_policies,
+                )
+            finally:
+                conn_eval.close()
+        m_stat = list(out.get("matched_static") or [])
+        m_dyn = list(out.get("matched_dynamic") or [])
+        hit = bool(m_stat or m_dyn) or str(out.get("action_taken") or "") in {"alerted", "blocked"}
+        if str(out.get("action_taken") or "") == "blocked":
+            blocked += 1
+        if hit:
+            caught += 1
+        else:
+            evaded += 1
+            ev_obj = rec.get("event_obj") or (json.loads(rec["event_json"]) if rec.get("event_json") else {})
+            if isinstance(ev_obj, dict):
+                evaded_event_objs.append(ev_obj)
+
+        probe_results.append(
+            {
+                "index": idx + 1,
+                "probe_label": p["probe_label"],
+                "mutation_axis": p["mutation_axis"],
+                "method": rec.get("method"),
+                "target": f"{rec.get('target_host') or ''}{rec.get('path') or ''}",
+                "service": rec.get("service"),
+                "operation": rec.get("operation"),
+                "user_agent": rec.get("user_agent"),
+                "region": rec.get("aws_region"),
+                "action_taken": out.get("action_taken"),
+                "risk_score": float(out.get("risk_score") or 0.0),
+                "matched_rules": [m.get("rule_id") or m.get("title") for m in (m_stat + m_dyn)],
+                "bypassed": not hit,
+            }
+        )
+
+    hardened_rule: dict[str, Any] | None = None
+    after_evaded = evaded
+    after_caught = caught
+    if auto_harden and evaded > 0 and cp in {"aws", "gcp", "azure"}:
+        vec = {
+            "vector_id": f"proxy-{src['proxy_event_id']}",
+            "cloud_provider": cp,
+            "service": svc,
+            "operation": op,
+            "technique_id": suggested_tid or "T9100",
+            "tactic": op_meta[2] if op_meta else "discovery",
+            "event_names": sorted({op, *[r["operation"] for r in probe_results if r["operation"]]}),
+        }
+        created = closed_loop._write_closed_loop_sigma_rule(vec, evaded_event_objs)
+        hardened_rule = dict(created)
+        hardened_rule["yaml"] = Path(created["path"]).read_text(encoding="utf-8")
+        # Re-test all probes against updated enhanced-v1 ruleset
+        conn_re = connect(path)
+        try:
+            enhanced_loaded = detect_replay.load_ruleset(conn_re, "enhanced-v1").rules
+        finally:
+            conn_re.close()
+        after_caught = 0
+        after_evaded = 0
+        for p, r in zip(probes, probe_results):
+            ev_obj = p["record"].get("event_obj") or {}
+            now_hit = not r["bypassed"] or any(
+                rule_obj.matches_cloud(cp) and rule_obj.matches(ev_obj)
+                for rule_obj in enhanced_loaded
+            )
+            r["caught_after_harden"] = now_hit
+            if now_hit:
+                after_caught += 1
+            else:
+                after_evaded += 1
+
+    # Check whether user has connected sandbox for this cloud so they can optionally escalate to full live cloud run
+    cloud_sandbox_ready = False
+    if cp == "aws":
+        cloud_sandbox_ready = bool(settings.RUNTIME_SESSION.provider_status("aws").get("connected") and not settings.get_connection_descriptor().read_only_mode)
+    elif cp == "gcp":
+        cloud_sandbox_ready = bool(settings.RUNTIME_SESSION.provider_status("gcp").get("connected") and not settings.get_gcp_connection_descriptor().read_only_mode)
+    elif cp == "azure":
+        cloud_sandbox_ready = bool(settings.RUNTIME_SESSION.provider_status("azure").get("connected") and not settings.get_azure_connection_descriptor().read_only_mode)
+
+    total = len(probe_results)
+    return {
+        "source_event": {
+            "proxy_event_id": src.get("proxy_event_id"),
+            "cloud_provider": cp,
+            "traffic_kind": t_kind,
+            "service": svc,
+            "operation": op,
+            "path": orig_path,
+            "action_taken": src.get("action_taken"),
+            "risk_score": src.get("risk_score"),
+            "matched_static": matched_static,
+            "matched_dynamic": matched_dynamic,
+        },
+        "suggested_technique_id": suggested_tid,
+        "cloud_sandbox_ready": cloud_sandbox_ready,
+        "summary": {
+            "total_attacks": total,
+            "caught": caught,
+            "blocked": blocked,
+            "evaded": evaded,
+            "evasion_rate": round((evaded / total) * 100.0, 1) if total else 0.0,
+            "after_caught": after_caught,
+            "after_evaded": after_evaded,
+            "after_evasion_rate": round((after_evaded / total) * 100.0, 1) if total else 0.0,
+        },
+        "probes": probe_results,
+        "hardened_rule": hardened_rule,
+    }

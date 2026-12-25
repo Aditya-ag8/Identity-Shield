@@ -18,7 +18,13 @@ from identity_shield.contracts import Variant
 from identity_shield.runner import diff as diff_module
 from identity_shield.runner import preflight as preflight_module
 from identity_shield.runner import sweeper
-from identity_shield.runner.collector import CloudTrailCollector, LocalCollector, insert_events
+from identity_shield.runner.collector import (
+    AzureAuditCollector,
+    CloudTrailCollector,
+    GcpAuditCollector,
+    LocalCollector,
+    insert_events,
+)
 from identity_shield.runner.executors import Executor, executor_for
 from identity_shield.runner.models import (
     ExecutionResult,
@@ -294,12 +300,28 @@ def run_trial(
     verification = verify(ctx, result)
 
     expected_names = tuple(ctx.technique.event_names)
+    cloud = str(getattr(ctx.technique, "cloud_provider", "") or "aws").strip().lower()
     if collector is None:
         if ctx.synthetic:
             collector = LocalCollector()
+        elif cloud == "gcp" and isinstance(ctx.session, Mapping):
+            collector = GcpAuditCollector(
+                access_token=str(ctx.session.get("access_token") or ""),
+                project_id=str(ctx.session.get("project_id") or ctx.account_id),
+                organization_id=str(ctx.session.get("organization_id") or ""),
+                scope=str(ctx.session.get("scope") or "single_project"),
+                http_fn=ctx.session.get("http_fn"),
+            )
+        elif cloud == "azure" and isinstance(ctx.session, Mapping):
+            collector = AzureAuditCollector(
+                arm_token=str(ctx.session.get("access_token") or ""),
+                graph_token=str(ctx.session.get("graph_token") or ""),
+                subscription_id=str(ctx.session.get("subscription_id") or ctx.account_id),
+                http_fn=ctx.session.get("http_fn"),
+            )
         else:
             queue_url = str(ctx.lab.get("queue_url") or "")
-            if queue_url and ctx.session is not None:
+            if queue_url and ctx.session is not None and hasattr(ctx.session, "client"):
                 collector = CloudTrailCollector(
                     ctx.session.client("sqs", region_name=ctx.region),
                     ctx.session.client("s3", region_name=ctx.region),
@@ -432,6 +454,7 @@ def run_campaign(
     session: Any = None,
     lab: Mapping[str, Any] | None = None,
     force: bool = False,
+    progress_fn: Any | None = None,
 ) -> CampaignResult:
     """Run every variant, baselines first so the validity diff has a reference."""
     ensure_run(
@@ -453,6 +476,8 @@ def run_campaign(
             variant.variant_id,
         ),
     )
+    total_planned = len(ordered) * repetitions
+    completed = 0
     for variant in ordered:
         technique = catalogue.technique(variant.technique_id)
         for repetition in range(1, repetitions + 1):
@@ -465,27 +490,45 @@ def run_campaign(
             trial_lab["expected_surface"] = expected_surface
             if synthetic:
                 trial_lab["clients"] = {}
+            tech_cloud = str(getattr(technique, "cloud_provider", "") or "aws").strip().lower()
+            sessions_map = trial_lab.get("sessions_by_cloud") or {}
+            accounts_map = trial_lab.get("accounts_by_cloud") or {}
+            regions_map = trial_lab.get("regions_by_cloud") or {}
+            trial_session = sessions_map.get(tech_cloud, session)
+            trial_account = str(accounts_map.get(tech_cloud) or account_id)
+            trial_region = str(regions_map.get(tech_cloud) or region)
             ctx = TrialContext(
                 run_id=run_id,
                 variant=variant,
                 technique=technique,
                 repetition=repetition,
-                account_id=account_id,
-                region=region,
+                account_id=trial_account,
+                region=trial_region,
                 lab=trial_lab,
                 synthetic=synthetic,
-                session=session,
+                session=trial_session,
             )
+            completed += 1
             try:
                 outcome = run_trial(conn, ctx, force=force)
             except Exception as exc:  # noqa: BLE001 - a single trial must not kill the campaign
                 result.errors.append(
                     f"{variant.variant_id} r{repetition}: {type(exc).__name__}: {exc}"
                 )
+                if progress_fn is not None:
+                    try:
+                        progress_fn(completed, total_planned, None, variant, technique, str(exc))
+                    except Exception:  # noqa: BLE001
+                        pass
                 continue
             result.outcomes.append(outcome)
             if outcome.error:
                 result.errors.append(f"{variant.variant_id} r{repetition}: {outcome.error}")
+            if progress_fn is not None:
+                try:
+                    progress_fn(completed, total_planned, outcome, variant, technique, outcome.error)
+                except Exception:  # noqa: BLE001
+                    pass
     conn.execute(
         "UPDATE lab_run SET ended_at = ? WHERE run_id = ?", (_now(), run_id)
     )

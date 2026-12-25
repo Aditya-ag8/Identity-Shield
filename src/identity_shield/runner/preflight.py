@@ -184,6 +184,30 @@ def _check_capability(ctx: TrialContext) -> PreflightCheck:
     )
 
 
+def _run_gcp_preflight(ctx: TrialContext) -> PreflightReport:
+    sess = ctx.session if isinstance(ctx.session, Mapping) else {}
+    token = str(sess.get("access_token") or "").strip()
+    proj = str(sess.get("project_id") or ctx.account_id or "").strip()
+    checks: list[PreflightCheck] = [
+        PreflightCheck("gcp_identity", "ok" if token else "fail", f"project {proj}" if token else "Missing active GCP OAuth/ADC token"),
+        PreflightCheck("gcp_project", "ok" if proj else "fail", proj or "Missing GCP Project ID"),
+        _check_capability(ctx),
+    ]
+    return PreflightReport(tuple(checks))
+
+
+def _run_azure_preflight(ctx: TrialContext) -> PreflightReport:
+    sess = ctx.session if isinstance(ctx.session, Mapping) else {}
+    token = str(sess.get("access_token") or "").strip()
+    sub = str(sess.get("subscription_id") or ctx.account_id or "").strip()
+    checks: list[PreflightCheck] = [
+        PreflightCheck("azure_identity", "ok" if token else "fail", f"subscription {sub}" if token else "Missing active Azure ARM token"),
+        PreflightCheck("azure_subscription", "ok" if sub else "fail", sub or "Missing Azure Subscription ID"),
+        _check_capability(ctx),
+    ]
+    return PreflightReport(tuple(checks))
+
+
 def run_preflight(
     ctx: TrialContext,
     *,
@@ -192,8 +216,13 @@ def run_preflight(
 ) -> PreflightReport:
     if ctx.synthetic:
         return PreflightReport(
-            (PreflightCheck("synthetic", "ok", "offline rehearsal: AWS checks intentionally skipped"),)
+            (PreflightCheck("synthetic", "ok", "offline rehearsal: cloud checks intentionally skipped"),)
         )
+    cloud = str(getattr(ctx.technique, "cloud_provider", "") or "aws").strip().lower()
+    if cloud == "gcp":
+        return _run_gcp_preflight(ctx)
+    if cloud == "azure":
+        return _run_azure_preflight(ctx)
     checks = [
         _check_identity(ctx, clients),
         _check_region(ctx),

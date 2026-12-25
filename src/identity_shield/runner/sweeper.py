@@ -45,6 +45,28 @@ def sweep(session, actions: list[Mapping[str, Any]], *, region: str) -> SweepRep
     report = SweepReport()
     if session is None:
         return report
+    if isinstance(session, Mapping):
+        for action in actions:
+            kind = str(action.get("kind") or "")
+            if kind == "gcp_sa_key" and action.get("key_resource"):
+                try:
+                    from identity_shield.clouds.connect import https_json
+
+                    http_fn = session.get("http_fn") or https_json
+                    token = str(session.get("access_token") or "")
+                    st, _ = http_fn(
+                        "DELETE",
+                        f"https://iam.googleapis.com/v1/{action['key_resource']}",
+                        {"Authorization": f"Bearer {token}"},
+                        None,
+                    )
+                    if st < 400 or st == 404:
+                        report.cleaned.append(kind)
+                    else:
+                        report.failed.append({"kind": kind, "detail": f"HTTP {st}"})
+                except Exception as exc:  # noqa: BLE001
+                    report.failed.append({"kind": kind, "detail": f"{type(exc).__name__}: {exc}"})
+        return report
     for action in actions:
         kind = str(action.get("kind") or "")
         try:
@@ -78,7 +100,7 @@ def sweep(session, actions: list[Mapping[str, Any]], *, region: str) -> SweepRep
 
 
 def find_residue(session, *, run_id: str, region: str) -> list[str]:
-    if session is None:
+    if session is None or not hasattr(session, "client"):
         return []
     try:
         response = _client(session, "resourcegroupstaggingapi", region).get_resources(

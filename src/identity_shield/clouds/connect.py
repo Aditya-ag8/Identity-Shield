@@ -353,6 +353,7 @@ def verify_and_connect_gcp(
     service_account = str(payload.get("service_account") or "").strip()
     region = str(payload.get("region") or "us-central1").strip() or "us-central1"
     gcloud_config = str(payload.get("gcloud_config") or "").strip()
+    read_only_mode = bool(payload["read_only_mode"]) if "read_only_mode" in payload else (scope == "organization")
 
     for label, val in (("project_id", project_id), ("organization_id", org_id), ("service_account", service_account)):
         if val and not _SAFE_ID_RE.match(val):
@@ -513,6 +514,7 @@ def verify_and_connect_gcp(
             "region": region,
             "scope": scope,
             "gcloud_config": gcloud_config,
+            "read_only_mode": read_only_mode,
         },
         "identity": {
             "principal": verified_email,
@@ -648,6 +650,7 @@ def verify_and_connect_azure(
     mg_id = str(payload.get("management_group_id") or "").strip()
     client_id = str(payload.get("client_id") or "").strip()
     location = str(payload.get("location") or "eastus").strip() or "eastus"
+    read_only_mode = bool(payload["read_only_mode"]) if "read_only_mode" in payload else (scope == "organization")
 
     for label, val in (("tenant_id", tenant_id), ("subscription_id", subscription_id), ("management_group_id", mg_id), ("client_id", client_id)):
         if val and not _SAFE_ID_RE.match(val):
@@ -797,6 +800,7 @@ def verify_and_connect_azure(
             "client_id": client_id or str(claims.get("appid") or ""),
             "location": location,
             "scope": scope,
+            "read_only_mode": read_only_mode,
         },
         "identity": {
             "principal": principal,
@@ -1135,3 +1139,33 @@ def upload_archive_azure_blob(
     if st >= 400:
         raise ValueError(f"Azure Blob telemetry upload failed ({st}): {_sanitize_error(msg, (arm_or_storage_token,))}")
     return {"archived": True, "provider": "azure", "container": container, "blob": clean_blob, "uri": url}
+
+
+https_json = _default_https_json
+https_bytes = _default_https_bytes
+
+
+def seed_gcp_canary_object(
+    *,
+    access_token: str,
+    bucket: str,
+    object_name: str = "id-shield-canary.txt",
+    content: bytes = b"identity-shield safe sandbox test canary object (non-sensitive)\n",
+    bytes_fn: Callable[..., tuple[int, str]] | None = None,
+) -> dict[str, Any]:
+    """Upload a benign test canary object into a sandbox GCS bucket for safe T1530.GCP01 live testing."""
+    bytes_fn = bytes_fn or _default_https_bytes
+    clean_bucket = str(bucket or "").strip()
+    if not _SAFE_BUCKET_RE.match(clean_bucket):
+        raise ValueError("Invalid or missing GCS bucket name — select or discover a bucket first")
+    clean_obj = str(object_name or "id-shield-canary.txt").lstrip("/")
+    url = f"https://storage.googleapis.com/upload/storage/v1/b/{urllib.parse.quote(clean_bucket)}/o?uploadType=media&name={urllib.parse.quote(clean_obj)}"
+    st, msg = bytes_fn(
+        "POST",
+        url,
+        {"Authorization": f"Bearer {access_token}", "Content-Type": "text/plain"},
+        content,
+    )
+    if st >= 400:
+        raise ValueError(f"GCS canary seed failed ({st}): {_sanitize_error(msg, (access_token,))}")
+    return {"seeded": True, "bucket": clean_bucket, "object": clean_obj, "bytes": len(content), "uri": f"gs://{clean_bucket}/{clean_obj}"}

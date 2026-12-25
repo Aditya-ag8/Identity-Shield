@@ -78,6 +78,23 @@ def check_holdout_frozen(conn, ruleset: str) -> None:
         )
 
 
+def _infer_trial_cloud(row: Mapping[str, Any]) -> str:
+    mapped = str(row.get("mapped_cloud") or "").strip().lower()
+    if mapped in {"aws", "gcp", "azure"}:
+        return mapped
+    exe = str(row.get("executor") or "").strip().lower()
+    if exe == "gcp_rest":
+        return "gcp"
+    if exe == "azure_rest":
+        return "azure"
+    tid = str(row.get("technique_id") or "").upper()
+    if ".GCP" in tid:
+        return "gcp"
+    if ".AZ" in tid:
+        return "azure"
+    return "aws"
+
+
 def trial_rows(
     conn,
     ruleset: str,
@@ -85,6 +102,7 @@ def trial_rows(
     run_id: str | None = None,
     include_holdout: bool = False,
     include_benign: bool = False,
+    cloud_provider: str | None = None,
 ) -> list[dict[str, Any]]:
     if include_holdout:
         check_holdout_frozen(conn, ruleset)
@@ -106,6 +124,8 @@ def trial_rows(
                v.technique_id, v.variant_set, v.factor_levels,
                lr.synthetic,
                COALESCE(te.tactic, '') AS tactic,
+               COALESCE(te.executor, '') AS executor,
+               (SELECT tcm.cloud_provider FROM technique_cloud_map tcm WHERE tcm.technique_id = v.technique_id LIMIT 1) AS mapped_cloud,
                CASE WHEN EXISTS (
                    SELECT 1 FROM alert a JOIN rule r ON r.rule_id = a.rule_id
                    WHERE a.trial_id = t.trial_id AND r.ruleset_version = ?
@@ -122,9 +142,15 @@ def trial_rows(
     """
     # The two detection placeholders come before the WHERE placeholders.
     ordered = [ruleset, ruleset] + where
+    cloud_filter = str(cloud_provider or "").strip().lower()
+    if cloud_filter in {"", "all"}:
+        cloud_filter = ""
     rows = []
     for row in conn.execute(sql, ordered):
         record = dict(row)
+        record["cloud_provider"] = _infer_trial_cloud(record)
+        if cloud_filter and record["cloud_provider"] != cloud_filter:
+            continue
         try:
             record["factor_levels"] = json.loads(record.get("factor_levels") or "{}")
         except json.JSONDecodeError:
@@ -173,8 +199,15 @@ def summarise(
     *,
     run_id: str | None = None,
     include_holdout: bool = False,
+    cloud_provider: str | None = None,
 ) -> dict[str, Any]:
-    rows = trial_rows(conn, ruleset, run_id=run_id, include_holdout=include_holdout)
+    rows = trial_rows(
+        conn,
+        ruleset,
+        run_id=run_id,
+        include_holdout=include_holdout,
+        cloud_provider=cloud_provider,
+    )
     overall = _aggregate(rows)
 
     by_technique: dict[str, Any] = {}
@@ -240,14 +273,15 @@ def paired(
     improved_ruleset: str,
     *,
     run_id: str | None = None,
+    cloud_provider: str | None = None,
 ) -> dict[str, Any]:
     baseline = {
         row["trial_id"]: row
-        for row in trial_rows(conn, baseline_ruleset, run_id=run_id)
+        for row in trial_rows(conn, baseline_ruleset, run_id=run_id, cloud_provider=cloud_provider)
     }
     improved = {
         row["trial_id"]: row
-        for row in trial_rows(conn, improved_ruleset, run_id=run_id)
+        for row in trial_rows(conn, improved_ruleset, run_id=run_id, cloud_provider=cloud_provider)
     }
     shared = sorted(set(baseline) & set(improved))
     usable = [

@@ -134,28 +134,34 @@ class ResourceBinding:
         if not data:
             return cls()
         defaults = cls()
+
+        def _val(key: str, default: str) -> str:
+            if key in data and data[key] is not None:
+                return str(data[key])
+            return default
+
         return cls(
             lab_name=str(data.get("lab_name") or defaults.lab_name),
-            region=str(data.get("region") or defaults.region),
-            data_bucket=str(data.get("data_bucket") or defaults.data_bucket),
-            data_key=str(data.get("data_key") or defaults.data_key),
-            trail_name=str(data.get("trail_name") or defaults.trail_name),
+            region=_val("region", defaults.region) or defaults.region,
+            data_bucket=_val("data_bucket", defaults.data_bucket),
+            data_key=_val("data_key", defaults.data_key),
+            trail_name=_val("trail_name", defaults.trail_name),
             queue_url=str(data.get("queue_url") or ""),
-            test_user_name=str(data.get("test_user_name") or defaults.test_user_name),
-            admin_role_name=str(data.get("admin_role_name") or defaults.admin_role_name),
+            test_user_name=_val("test_user_name", defaults.test_user_name),
+            admin_role_name=_val("admin_role_name", defaults.admin_role_name),
             instance_id=str(data.get("instance_id") or ""),
             gcp_project_id=str(data.get("gcp_project_id") or ""),
-            gcp_region=str(data.get("gcp_region") or defaults.gcp_region),
+            gcp_region=_val("gcp_region", defaults.gcp_region) or defaults.gcp_region,
             gcp_bucket=str(data.get("gcp_bucket") or ""),
-            gcp_object_key=str(data.get("gcp_object_key") or defaults.gcp_object_key),
+            gcp_object_key=_val("gcp_object_key", defaults.gcp_object_key),
             gcp_secret_name=str(data.get("gcp_secret_name") or ""),
             gcp_service_account=str(data.get("gcp_service_account") or ""),
-            gcp_log_sink=str(data.get("gcp_log_sink") or defaults.gcp_log_sink),
+            gcp_log_sink=_val("gcp_log_sink", defaults.gcp_log_sink),
             azure_subscription_id=str(data.get("azure_subscription_id") or ""),
-            azure_location=str(data.get("azure_location") or defaults.azure_location),
-            azure_resource_group=str(data.get("azure_resource_group") or defaults.azure_resource_group),
+            azure_location=_val("azure_location", defaults.azure_location) or defaults.azure_location,
+            azure_resource_group=_val("azure_resource_group", defaults.azure_resource_group),
             azure_key_vault=str(data.get("azure_key_vault") or ""),
-            azure_secret_name=str(data.get("azure_secret_name") or defaults.azure_secret_name),
+            azure_secret_name=_val("azure_secret_name", defaults.azure_secret_name),
             azure_storage_account=str(data.get("azure_storage_account") or ""),
             azure_vm_name=str(data.get("azure_vm_name") or ""),
             azure_spn_id=str(data.get("azure_spn_id") or ""),
@@ -257,6 +263,7 @@ class AzureConnectionDescriptor:
             client_id=str(data.get("client_id") or ""),
             location=str(data.get("location") or defaults.location),
             scope=str(data.get("scope") or defaults.scope),
+            read_only_mode=bool(data.get("read_only_mode", True)),
         )
 
 

@@ -1,8 +1,5 @@
 # Rule set registry.
-#
-# Pre-registration matters: baseline-v1 must be frozen (`frozen_at` set) BEFORE
-# any variant result is inspected, otherwise the round-2 "improvement" claim is
-# just overfitting to the test set.
+
 
 rulesets:
   baseline-v1:

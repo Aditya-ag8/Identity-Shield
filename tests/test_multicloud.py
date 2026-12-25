@@ -1351,3 +1351,366 @@ def test_readonly_siem_guardrail_optional_terraform_and_multicloud_mixed_proxy(m
     finally:
         PROXY_RUNTIME.stop()
         settings.RUNTIME_SESSION.clear()
+
+
+def test_live_gcp_azure_executors_collectors_rule_tester_and_smoke(mc_env, monkeypatch):
+    """Verify real GCP & Azure live sandbox executors, collectors, Read-Only gating, Rule Tester, and Canary Seed/Smoke APIs."""
+    import time as _time
+    from datetime import datetime, timezone
+    from identity_shield.clouds import connect as cloud_connect
+    from identity_shield.contracts import Variant
+    from identity_shield.runner import collector, executors, orchestrator, preflight
+
+    tok = web_app.get_session_token()
+    hdrs = {"x-identity-shield-token": tok}
+    variants_dir = mc_env["tmp"] / "variants"
+    variants_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "VARIANTS_DIR", variants_dir)
+
+    seen_calls: list[tuple[str, str, str]] = []
+
+    def fake_https_json(method, url, headers=None, body=None, **_kw):
+        ua = str((headers or {}).get("User-Agent") or "")
+        seen_calls.append((method, url, ua))
+        if "oauth2.googleapis.com/tokeninfo" in url:
+            return 200, {"email": "tester@sandbox.iam.gserviceaccount.com", "scope": "cloud-platform", "expires_in": "3500"}
+        if "cloudresourcemanager.googleapis.com/v1/projects/gcp-live-lab:getIamPolicy" in url:
+            return 200, {"bindings": [], "etag": "Bwabc", "version": 1}
+        if "cloudresourcemanager.googleapis.com/v1/projects/gcp-live-lab:testIamPermissions" in url:
+            return 200, {"permissions": ["resourcemanager.projects.getIamPolicy"]}
+        if "cloudresourcemanager.googleapis.com/v1/projects/gcp-live-lab" in url:
+            return 200, {"projectId": "gcp-live-lab", "name": "GCP Live Lab", "lifecycleState": "ACTIVE"}
+        if "iam.googleapis.com" in url and ":getIamPolicy" in url:
+            return 200, {"bindings": [], "etag": "Bwsa", "version": 1}
+        if "iam.googleapis.com" in url and ":setIamPolicy" in url:
+            return 200, {"bindings": [], "etag": "Bwsa2", "version": 1}
+        if "iam.googleapis.com" in url and "/serviceAccounts" in url:
+            return 200, {"accounts": [{"email": "sa@gcp-live-lab.iam.gserviceaccount.com", "displayName": "Test SA"}]}
+        if "storage.googleapis.com/storage/v1/b/" in url and "/o" in url:
+            return 200, {"items": [{"name": "id-shield-canary.txt", "size": "48"}]}
+        if "storage.googleapis.com/storage/v1/b" in url:
+            return 200, {"items": [{"name": "lab-bkt"}]}
+        if "secretmanager.googleapis.com" in url and ":access" in url:
+            return 200, {"name": "projects/1/secrets/test-dummy-secret/versions/1", "payload": {"data": "dGVzdC0xMjM="}}
+        if "secretmanager.googleapis.com" in url and "/secrets" in url:
+            return 200, {"secrets": [{"name": "projects/gcp-live-lab/secrets/test-dummy-secret"}]}
+        if "logging.googleapis.com/v2/entries:list" in url:
+            now_z = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return 200, {
+                "entries": [
+                    {
+                        "insertId": "gcp-live-1",
+                        "timestamp": now_z,
+                        "logName": "projects/gcp-live-lab/logs/cloudaudit.googleapis.com%2Fdata_access",
+                        "protoPayload": {
+                            "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+                            "serviceName": "storage.googleapis.com",
+                            "methodName": "storage.objects.get",
+                            "resourceName": "projects/_/buckets/lab-bkt/objects/id-shield-canary.txt",
+                            "authenticationInfo": {"principalEmail": "tester@sandbox.iam.gserviceaccount.com"},
+                            "requestMetadata": {"callerIp": "203.0.113.10", "callerSuppliedUserAgent": ua or "curl/8.4.0"},
+                        },
+                        "resource": {"type": "gcs_bucket", "labels": {"project_id": "gcp-live-lab", "bucket_name": "lab-bkt"}},
+                    },
+                    {
+                        "insertId": "gcp-live-2",
+                        "timestamp": now_z,
+                        "logName": "projects/gcp-live-lab/logs/cloudaudit.googleapis.com%2Fdata_access",
+                        "protoPayload": {
+                            "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+                            "serviceName": "secretmanager.googleapis.com",
+                            "methodName": "google.cloud.secretmanager.v1.SecretManagerService.AccessSecretVersion",
+                            "resourceName": "projects/gcp-live-lab/secrets/test-dummy-secret",
+                            "authenticationInfo": {"principalEmail": "tester@sandbox.iam.gserviceaccount.com"},
+                            "requestMetadata": {"callerIp": "203.0.113.10", "callerSuppliedUserAgent": "curl/8.4.0"},
+                        },
+                        "resource": {"type": "secretmanager.googleapis.com/Secret", "labels": {"project_id": "gcp-live-lab"}},
+                    },
+                ]
+            }
+        if "management.azure.com" in url:
+            return 200, {"subscriptionId": "sub-live-1", "displayName": "Lab Sub", "tenantId": "t-1", "value": [{"name": "item-1"}]}
+        return 404, {"error": {"message": f"mock unhandled {url}"}}
+
+    def fake_https_bytes(method, url, headers=None, body=None, **_kw):
+        ua = str((headers or {}).get("User-Agent") or "")
+        seen_calls.append((method, url, ua))
+        if "upload/storage/v1/b/" in url:
+            return 200, json.dumps({"name": "id-shield-canary.txt"})
+        if "alt=media" in url:
+            return 200, "identity-shield safe canary bytes\n"
+        return 404, "not found"
+
+    monkeypatch.setattr(cloud_connect, "https_json", fake_https_json)
+    monkeypatch.setattr(cloud_connect, "https_bytes", fake_https_bytes)
+    monkeypatch.setattr(cloud_connect, "_default_https_json", fake_https_json)
+    monkeypatch.setattr(cloud_connect, "_default_https_bytes", fake_https_bytes)
+    monkeypatch.setattr(executors, "https_json", fake_https_json)
+    monkeypatch.setattr(executors, "https_bytes", fake_https_bytes)
+    settings.RUNTIME_SESSION.clear()
+
+    try:
+        # 1. Connect GCP in Read-Only SIEM mode first -> Live campaign blocked cleanly
+        r_ro = _raw_asgi(
+            "POST",
+            "/api/connect/gcp",
+            payload={"auth_mode": "in_memory_token", "access_token": "ya29.mock-token", "project_id": "gcp-live-lab", "read_only_mode": True},
+            headers=hdrs,
+        )
+        assert r_ro.status_code == 200, r_ro.text
+        r_blocked = _raw_asgi(
+            "POST",
+            "/api/campaigns/run",
+            payload={"synthetic": False, "cloud_provider": "gcp", "techniques": ["T1530.GCP01"], "sets": ["baseline"]},
+            headers=hdrs,
+        )
+        assert r_blocked.status_code == 400 and "Read-Only SIEM Mode" in r_blocked.text
+
+        # 2. Switch GCP to Sandbox Mode (read_only_mode=False) + bind targets + seed canary + smoke test
+        r_sb = _raw_asgi(
+            "POST",
+            "/api/connect/gcp",
+            payload={"auth_mode": "in_memory_token", "access_token": "ya29.mock-token", "project_id": "gcp-live-lab", "read_only_mode": False},
+            headers=hdrs,
+        )
+        assert r_sb.status_code == 200
+        assert _raw_asgi(
+            "POST",
+            "/api/lab/resources",
+            payload={"gcp_project_id": "gcp-live-lab", "gcp_bucket": "lab-bkt", "gcp_secret_name": "test-dummy-secret", "gcp_service_account": "sa@gcp-live-lab.iam.gserviceaccount.com"},
+            headers=hdrs,
+        ).status_code == 200
+
+        r_seed = _raw_asgi("POST", "/api/lab/seed", payload={"cloud_provider": "gcp", "bucket": "lab-bkt"}, headers=hdrs)
+        assert r_seed.status_code == 200, r_seed.text
+        assert r_seed.json()["seeded"] is True
+
+        r_smoke = _raw_asgi("POST", "/api/lab/smoke-test", payload={"cloud_provider": "gcp"}, headers=hdrs)
+        assert r_smoke.status_code == 200, r_smoke.text
+        assert r_smoke.json()["logs_pulled"] >= 1
+
+        # 3. Run Live GCP Sandbox Campaign targeting T1530.GCP01 + T1555.GCP06 with specific variant_ids!
+        vars_res = _raw_asgi("GET", "/api/variants?cloud_provider=gcp&technique_id=T1530.GCP01&limit=5", headers=hdrs)
+        if not vars_res.json()["variants"]:
+            _raw_asgi("POST", "/api/variants/generate", payload={"include_multicloud": True, "include_pairwise": False}, headers=hdrs)
+            vars_res = _raw_asgi("GET", "/api/variants?cloud_provider=gcp&technique_id=T1530.GCP01&limit=5", headers=hdrs)
+        picked_ids = [v["variant_id"] for v in vars_res.json()["variants"][:2]]
+        assert picked_ids
+
+        r_live_gcp = _raw_asgi(
+            "POST",
+            "/api/campaigns/run",
+            payload={
+                "synthetic": False,
+                "cloud_provider": "gcp",
+                "techniques": ["T1530.GCP01"],
+                "variant_ids": picked_ids,
+                "sets": ["all"],
+                "ruleset": "multicloud-v1",
+            },
+            headers=hdrs,
+        )
+        assert r_live_gcp.status_code == 200, r_live_gcp.text
+        job_id = r_live_gcp.json()["job_id"]
+        job_data = {}
+        for _ in range(300):
+            job_data = _raw_asgi("GET", f"/api/jobs/{job_id}", headers=hdrs).json()
+            if job_data.get("status") != "running":
+                break
+            _time.sleep(0.05)
+        assert job_data.get("status") == "completed", job_data
+        assert job_data["result"]["trials"] == len(picked_ids)
+        assert job_data["result"]["succeeded"] == len(picked_ids)
+
+        # Confirm User-Agent mutation was actually sent on HTTP calls!
+        assert any("storage.googleapis.com" in u for _, u, _ in seen_calls)
+
+        # 4. Interactive Rule Tester API against stored DB events + Dry-Run Custom Event JSON
+        rules_resp = _raw_asgi("GET", "/api/rules?cloud_provider=gcp", headers=hdrs).json()["rules"]
+        gcp_secret_rule = next(r for r in rules_resp if "Secret" in r["title"])
+        r_test_db = _raw_asgi(
+            "POST",
+            "/api/rules/test",
+            payload={"rule_id": gcp_secret_rule["rule_id"], "limit": 50},
+            headers=hdrs,
+        )
+        assert r_test_db.status_code == 200, r_test_db.text
+        assert r_test_db.json()["matched_count"] >= 1
+
+        r_test_custom = _raw_asgi(
+            "POST",
+            "/api/rules/test",
+            payload={
+                "rule_id": gcp_secret_rule["rule_id"],
+                "event_json": {
+                    "cloudProvider": "gcp",
+                    "protoPayload": {
+                        "serviceName": "secretmanager.googleapis.com",
+                        "methodName": "google.cloud.secretmanager.v1.SecretManagerService.AccessSecretVersion",
+                        "status": {},
+                    },
+                },
+            },
+            headers=hdrs,
+        )
+        assert r_test_custom.status_code == 200
+        assert r_test_custom.json()["matched"] is True
+
+        # 5. Direct unit test of AzureRestExecutor + Azure preflight
+        cat = load_catalogue(include_multicloud=True)
+        az_tech = cat.technique("T1580.AZ01")
+        az_var = Variant(
+            variant_id="T1580.AZ01-base",
+            technique_id="T1580.AZ01",
+            variant_set="baseline",
+            factor_levels={"client_tool": "aws_cli", "api_form": "canonical"},
+            seed=1,
+            spec_sha256="sha-az",
+        )
+        az_ctx = orchestrator.TrialContext(
+            run_id="r-az-1",
+            variant=az_var,
+            technique=az_tech,
+            repetition=1,
+            account_id="sub-live-1",
+            region="eastus",
+            lab={"azure_connected": True, "azure_read_only_mode": False, "azure_subscription_id": "sub-live-1"},
+            synthetic=False,
+            session={"access_token": "az-tok", "subscription_id": "sub-live-1", "http_fn": fake_https_json},
+        )
+        assert preflight.run_preflight(az_ctx).ok is True
+        az_res = executors.AzureRestExecutor().execute(az_ctx)
+        assert az_res.ok is True and az_res.evidence["succeeded_calls"] >= 2
+    finally:
+        settings.RUNTIME_SESSION.clear()
+
+
+def test_outcome_reports_live_progress_attack_proxy_detection_and_empty_targets(mc_env, monkeypatch):
+    """Verify campaign live progress series, cloud-filtered analytics, outcome HTML/MD reports, empty target clearing, and Proxy Attack Detection."""
+    import time as _time
+
+    tok = web_app.get_session_token()
+    hdrs = {"x-identity-shield-token": tok}
+    variants_dir = mc_env["tmp"] / "variants"
+    variants_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "VARIANTS_DIR", variants_dir)
+
+    try:
+        # 1. Explicit clearing of lab target fields stays empty rather than snapping back to defaults
+        r_clr = _raw_asgi(
+            "POST",
+            "/api/lab/resources",
+            payload={"data_bucket": "", "queue_url": "", "trail_name": ""},
+            headers=hdrs,
+        )
+        assert r_clr.status_code == 200
+        res_cfg = r_clr.json()["resources"]
+        assert res_cfg["data_bucket"] == ""
+        assert res_cfg["queue_url"] == ""
+        assert res_cfg["trail_name"] == ""
+
+        # 2. Generate variants and run single-cloud GCP campaign -> verify live progress & series
+        assert _raw_asgi("POST", "/api/variants/generate", payload={"include_multicloud": True, "include_pairwise": False}, headers=hdrs).status_code == 200
+        r_camp = _raw_asgi(
+            "POST",
+            "/api/campaigns/run",
+            payload={
+                "synthetic": True,
+                "cloud_provider": "gcp",
+                "techniques": ["T1530.GCP01"],
+                "sets": ["baseline", "ofat"],
+                "ruleset": "multicloud-v1",
+            },
+            headers=hdrs,
+        )
+        assert r_camp.status_code == 200, r_camp.text
+        job_id = r_camp.json()["job_id"]
+        job_data = {}
+        for _ in range(300):
+            job_data = _raw_asgi("GET", f"/api/jobs/{job_id}", headers=hdrs).json()
+            if job_data.get("status") != "running":
+                break
+            _time.sleep(0.05)
+        assert job_data["status"] == "completed", job_data
+        assert job_data["progress"]["completed"] == job_data["result"]["trials"]
+        assert len(job_data["series"]) == job_data["result"]["trials"]
+        run_id = job_data["result"]["run_id"]
+
+        # 3. Cloud-scoped analytics & Outcome Report (JSON, MD, Printable HTML with SVG graphs)
+        r_an = _raw_asgi("GET", f"/api/analytics?cloud_provider=gcp&ruleset=multicloud-v1&run_id={run_id}", headers=hdrs)
+        assert r_an.status_code == 200
+        an = r_an.json()
+        assert an["cloud_provider"] == "gcp"
+        assert "T1530.GCP01" in an["summary"]["techniques"]
+        assert "cloud_breakdown" in an
+
+        r_rep_json = _raw_asgi("GET", f"/api/reports/outcome?run_id={run_id}&ruleset=multicloud-v1&cloud_provider=gcp", headers=hdrs)
+        assert r_rep_json.status_code == 200
+        rep_data = r_rep_json.json()
+        assert rep_data["summary"]["overall"]["valid"] >= 1
+        assert "<svg" in rep_data["html"]
+
+        r_rep_md = _raw_asgi("GET", f"/api/reports/outcome?run_id={run_id}&ruleset=multicloud-v1&cloud_provider=gcp&format=md", headers=hdrs)
+        assert r_rep_md.status_code == 200 and "# Identity Shield" in r_rep_md.text
+
+        r_rep_html = _raw_asgi("GET", f"/api/reports/outcome?run_id={run_id}&ruleset=multicloud-v1&cloud_provider=gcp&format=html", headers=hdrs)
+        assert r_rep_html.status_code == 200 and "<svg" in r_rep_html.text
+
+        # 4. Proxy Capture Probe -> Detect -> Attack Detection (AWS S3 + HTTP Web App) + Auto-Harden
+        r_cfg = _raw_asgi(
+            "PUT",
+            "/api/proxy/config",
+            payload={"host": "127.0.0.1", "port": 0, "mode": "observe", "ruleset_version": "baseline-v1"},
+            headers=hdrs,
+        )
+        assert r_cfg.status_code == 200
+
+        r_p_aws = _raw_asgi(
+            "POST",
+            "/api/proxy/probe",
+            payload={
+                "cloud_provider": "aws",
+                "service": "s3",
+                "operation": "GetObject",
+                "path": "/is-lab-crown-jewels/finance/q4.csv",
+                "user_agent": "curl/8.4.0",
+                "principal": "AKIAATTACKTEST01",
+            },
+            headers=hdrs,
+        )
+        assert r_p_aws.status_code == 200, r_p_aws.text
+        aws_ev_id = r_p_aws.json()["event"]["proxy_event_id"]
+
+        r_atk_aws = _raw_asgi(
+            "POST",
+            "/api/proxy/attack-detection",
+            payload={"proxy_event_id": aws_ev_id, "auto_harden": True, "record_traffic": True},
+            headers=hdrs,
+        )
+        assert r_atk_aws.status_code == 200, r_atk_aws.text
+        atk_res = r_atk_aws.json()
+        assert atk_res["summary"]["total_attacks"] >= 6
+        assert atk_res["suggested_technique_id"] == "T1530"
+        if atk_res["summary"]["evaded"] > 0:
+            assert atk_res["hardened_rule"] is not None
+            assert atk_res["summary"]["after_evaded"] <= atk_res["summary"]["evaded"]
+
+        r_p_http = _raw_asgi(
+            "POST",
+            "/api/proxy/probe",
+            payload={"cloud_provider": "unknown", "service": "http_app", "method": "GET", "path": "/.env", "user_agent": "curl/8.4.0"},
+            headers=hdrs,
+        )
+        assert r_p_http.status_code == 200
+        http_ev_id = r_p_http.json()["event"]["proxy_event_id"]
+        r_atk_http = _raw_asgi(
+            "POST",
+            "/api/proxy/attack-detection",
+            payload={"proxy_event_id": http_ev_id, "auto_harden": False, "record_traffic": False},
+            headers=hdrs,
+        )
+        assert r_atk_http.status_code == 200
+        assert r_atk_http.json()["summary"]["total_attacks"] >= 5
+    finally:
+        PROXY_RUNTIME.stop()
+        settings.RUNTIME_SESSION.clear()

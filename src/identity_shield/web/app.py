@@ -271,6 +271,24 @@ async def api_lab_resources(request: Request) -> JSONResponse:
         return _json_error(exc, 400)
 
 
+async def api_lab_seed(request: Request) -> JSONResponse:
+    try:
+        payload = await _body(request)
+        res = await asyncio.to_thread(service.seed_sandbox_canary_service, payload)
+        return JSONResponse(res)
+    except Exception as exc:  # noqa: BLE001
+        return _json_error(exc, 400)
+
+
+async def api_lab_smoke_test(request: Request) -> JSONResponse:
+    try:
+        payload = await _body(request)
+        res = await asyncio.to_thread(service.run_live_smoke_test_service, payload)
+        return JSONResponse(res)
+    except Exception as exc:  # noqa: BLE001
+        return _json_error(exc, 400)
+
+
 async def api_lab_plan(request: Request) -> JSONResponse:
     try:
         payload = await _body(request)
@@ -452,6 +470,17 @@ async def api_rules_replay(request: Request) -> JSONResponse:
         return _json_error(exc, 400)
 
 
+async def api_rules_test(request: Request) -> JSONResponse:
+    try:
+        payload = await _body(request)
+        res = await asyncio.to_thread(service.test_sigma_rule_service, payload)
+        return JSONResponse(res)
+    except KeyError as exc:
+        return _json_error(exc, 404)
+    except Exception as exc:  # noqa: BLE001
+        return _json_error(exc, 400)
+
+
 async def api_thresholds_get(_request: Request) -> JSONResponse:
     return JSONResponse({"thresholds": settings.get_thresholds().to_dict()})
 
@@ -577,6 +606,54 @@ async def api_proxy_clear(_request: Request) -> JSONResponse:
         return JSONResponse(service.clear_proxy_events())
     except Exception as exc:  # noqa: BLE001
         return _json_error(exc, 500)
+
+
+async def api_proxy_probe(request: Request) -> JSONResponse:
+    try:
+        payload = await _body(request)
+        res = await asyncio.to_thread(service.send_proxy_probe_service, payload)
+        return JSONResponse(res)
+    except Exception as exc:  # noqa: BLE001
+        return _json_error(exc, 400)
+
+
+async def api_proxy_attack_detection(request: Request) -> JSONResponse:
+    try:
+        payload = await _body(request)
+        res = await asyncio.to_thread(service.attack_proxy_detection_service, payload)
+        return JSONResponse(res)
+    except KeyError as exc:
+        return _json_error(exc, 404)
+    except Exception as exc:  # noqa: BLE001
+        return _json_error(exc, 400)
+
+
+async def api_reports_outcome(request: Request) -> Response:
+    try:
+        q = request.query_params
+        fmt = str(q.get("format") or "json").strip().lower()
+        bundle = await asyncio.to_thread(
+            service.build_outcome_report_service,
+            run_id=q.get("run_id") or None,
+            ruleset=q.get("ruleset") or "baseline-v1",
+            improved=q.get("improved") or "improved-v1",
+            cloud_provider=q.get("cloud_provider") or "",
+        )
+        if fmt == "md":
+            return Response(
+                content=str(bundle.get("markdown") or ""),
+                media_type="text/markdown; charset=utf-8",
+                headers={"Content-Disposition": "attachment; filename=identity-shield-outcome-report.md"},
+            )
+        if fmt == "html":
+            return Response(
+                content=str(bundle.get("html") or ""),
+                media_type="text/html; charset=utf-8",
+                headers={"Content-Disposition": "attachment; filename=identity-shield-outcome-report.html"},
+            )
+        return JSONResponse(bundle)
+    except Exception as exc:  # noqa: BLE001
+        return _json_error(exc, 400)
 
 
 async def api_rules_audit(request: Request) -> JSONResponse:
@@ -867,6 +944,8 @@ routes = [
     Route("/api/lab/doctor", api_lab_doctor, methods=["POST"]),
     Route("/api/lab/census", api_lab_census, methods=["POST"]),
     Route("/api/lab/resources", api_lab_resources, methods=["POST"]),
+    Route("/api/lab/seed", api_lab_seed, methods=["POST"]),
+    Route("/api/lab/smoke-test", api_lab_smoke_test, methods=["POST"]),
     Route("/api/lab/plan", api_lab_plan, methods=["POST"]),
     Route("/api/lab/up", api_lab_up, methods=["POST"]),
     Route("/api/lab/down", api_lab_down, methods=["POST"]),
@@ -884,6 +963,7 @@ routes = [
     Route("/api/rules/custom", api_rules_custom_save, methods=["POST"]),
     Route("/api/rules/custom/{name}", api_rules_custom_delete, methods=["DELETE"]),
     Route("/api/rules/replay", api_rules_replay, methods=["POST"]),
+    Route("/api/rules/test", api_rules_test, methods=["POST"]),
     Route("/api/rules/audit", api_rules_audit, methods=["GET"]),
     Route("/api/rules/enhance/preview", api_rules_enhance_preview, methods=["POST"]),
     Route("/api/rules/enhance/apply", api_rules_enhance_apply, methods=["POST"]),
@@ -902,7 +982,10 @@ routes = [
     Route("/api/proxy/events", api_proxy_events, methods=["GET"]),
     Route("/api/proxy/stream", api_proxy_stream, methods=["GET"]),
     Route("/api/proxy/simulate", api_proxy_simulate, methods=["POST"]),
+    Route("/api/proxy/probe", api_proxy_probe, methods=["POST"]),
+    Route("/api/proxy/attack-detection", api_proxy_attack_detection, methods=["POST"]),
     Route("/api/proxy/clear", api_proxy_clear, methods=["POST"]),
+    Route("/api/reports/outcome", api_reports_outcome, methods=["GET"]),
     Route("/api/thresholds", api_thresholds_get, methods=["GET"]),
     Route("/api/thresholds", api_thresholds_put, methods=["PUT"]),
     Route("/api/storage", api_storage_get, methods=["GET"]),

@@ -47,7 +47,98 @@ def check_technique_capability(
             reason="Synthetic rehearsal: offline fixture replay is always available",
             required_services=(),
             telemetry_dependency="fixture_event",
-            limitations="Simulated fixture events, no live AWS execution",
+            limitations="Simulated fixture events, no live cloud execution",
+        )
+
+    cloud = str(getattr(technique, "cloud_provider", "") or "").strip().lower()
+    if not cloud:
+        tid_u = str(technique_id or "").upper()
+        cloud = "gcp" if ".GCP" in tid_u else ("azure" if ".AZ" in tid_u else "aws")
+
+    if cloud == "gcp":
+        if lab_config.get("gcp_read_only_mode"):
+            return TechniqueCapability(
+                technique_id=technique_id,
+                available=False,
+                reason="GCP Read-Only SIEM Mode is enabled; switch to Sandbox Mode on a test project for live variants.",
+                required_services=("logging", "cloudresourcemanager"),
+                telemetry_dependency="gcp_audit_logs",
+                limitations="Live probes are disabled while Read-Only SIEM Mode is active.",
+            )
+        if not lab_config.get("gcp_connected"):
+            return TechniqueCapability(
+                technique_id=technique_id,
+                available=False,
+                reason="GCP is not connected; connect in Connections -> GCP to run live variants.",
+                required_services=("cloudresourcemanager", "logging"),
+                telemetry_dependency="gcp_audit_logs",
+                limitations="Synthetic rehearsal still runs offline without GCP credentials.",
+            )
+        proj = str(lab_config.get("gcp_project_id") or "").strip()
+        if not proj:
+            return TechniqueCapability(
+                technique_id=technique_id,
+                available=False,
+                reason="Missing bound GCP Project ID in Lab Resources.",
+                required_services=("cloudresourcemanager",),
+                telemetry_dependency="gcp_audit_logs",
+            )
+        if technique_id == "T1530.GCP01" and not str(lab_config.get("gcp_bucket") or "").strip():
+            return TechniqueCapability(
+                technique_id=technique_id,
+                available=False,
+                reason="T1530.GCP01 requires a bound Target GCS Bucket in Lab Resources (Discover GCP -> Use).",
+                required_services=("storage", "logging"),
+                telemetry_dependency="gcp_data_access",
+            )
+        if technique_id == "T1555.GCP06" and not str(lab_config.get("gcp_secret_name") or "").strip():
+            return TechniqueCapability(
+                technique_id=technique_id,
+                available=False,
+                reason="T1555.GCP06 requires a bound Secret Manager Target in Lab Resources (Discover GCP -> Use).",
+                required_services=("secretmanager", "logging"),
+                telemetry_dependency="gcp_data_access",
+            )
+        return TechniqueCapability(
+            technique_id=technique_id,
+            available=True,
+            reason=f"Live GCP sandbox project {proj!r} connected (Data Access Audit Logs + REST execution ready)",
+            required_services=tuple(
+                {str(c.get("service")) for c in getattr(technique, "api_calls", ()) if c.get("service")}
+                or {"cloudresourcemanager", "logging"}
+            ),
+            telemetry_dependency="gcp_data_access" if getattr(technique, "requires_data_events", False) else "gcp_audit_logs",
+            limitations="Scoped strictly to bound sandbox targets; mutating checks preserve/roll back IAM state cleanly.",
+        )
+
+    if cloud == "azure":
+        if lab_config.get("azure_read_only_mode"):
+            return TechniqueCapability(
+                technique_id=technique_id,
+                available=False,
+                reason="Azure Read-Only SIEM Mode is enabled; switch to Sandbox Mode on a test subscription for live runs.",
+                required_services=("Microsoft.Insights",),
+                telemetry_dependency="azure_activity",
+            )
+        if not lab_config.get("azure_connected"):
+            return TechniqueCapability(
+                technique_id=technique_id,
+                available=False,
+                reason="Azure is not connected; connect in Connections -> Azure to run live variants.",
+                required_services=("Microsoft.Resources",),
+                telemetry_dependency="azure_activity",
+                limitations="Synthetic rehearsal still runs offline without Azure credentials.",
+            )
+        return TechniqueCapability(
+            technique_id=technique_id,
+            available=True,
+            reason=f"Live Azure sandbox subscription {str(lab_config.get('azure_subscription_id') or '')!r} connected",
+            required_services=tuple(
+                {str(c.get("service")) for c in getattr(technique, "api_calls", ()) if c.get("service")}
+                or {"Microsoft.Resources"}
+            ),
+            telemetry_dependency="azure_activity",
+            limitations="Scoped strictly to bound sandbox subscription / Key Vault targets.",
         )
 
     enable_data_events = bool(lab_config.get("enable_data_events", False))

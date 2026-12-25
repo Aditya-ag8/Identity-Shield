@@ -47,20 +47,20 @@ def record_factor_provenance(
     elif req_tool == "boto3_default":
         factors["client_tool"] = {
             "requested": req_tool,
-            "applied": "boto3_default",
-            "observed": (events[0].get("userAgent") if events else None) or "Boto3/botocore",
+            "applied": f"{ctx.technique.cloud_provider}_default",
+            "observed": (events[0].get("userAgent") if events else None) or result.evidence.get("user_agent") or "SDK/Default",
             "mutation_type": "genuine",
-            "detail": "Standard stock boto3/botocore SDK execution",
+            "detail": f"Standard {ctx.technique.cloud_provider.upper()} SDK/client execution",
         }
     else:
         factors["client_tool"] = {
             "requested": req_tool,
-            "applied": f"boto3_with_{req_tool}_user_agent",
-            "observed": (events[0].get("userAgent") if events else None) or f"Custom-User-Agent ({req_tool})",
+            "applied": f"rest_with_{req_tool}_user_agent",
+            "observed": (events[0].get("userAgent") if events else None) or result.evidence.get("user_agent") or f"Custom-User-Agent ({req_tool})",
             "mutation_type": "partial",
             "detail": (
-                f"User-Agent HTTP header modified via botocore.config.Config(user_agent=...); "
-                f"underlying client is Python boto3, NOT a genuine {req_tool} binary process"
+                f"User-Agent HTTP header modified to mimic {req_tool}; "
+                f"underlying client is Python executor, NOT a genuine {req_tool} binary process"
             ),
         }
 
